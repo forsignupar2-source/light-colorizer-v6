@@ -1,0 +1,1796 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+<title>Light 上色 V6 批量版 — ZIP / EPUB / PDF / 多圖</title>
+<!--
+  Light 上色 V6 批量版（單檔 HTML/JS，免伺服器）
+  模型：Manga Light Colorizer V6 by sharky172（CC BY-NC-SA 4.0，非商用）
+        https://huggingface.co/sharky172/manga-light-colorizer
+
+  原有推論 Pipeline（完整保留）：
+    - 灰階 resize 正方形 infer-size（512 / 640 / 768）-> L = gray/127.5 - 1
+    - SAM encoder：rgb_input [1,3,1024,1024]（灰階 0..1 三通道）
+    - Generator：L_bw [1,1,S,S] + sam_level0 + sam_level1 + wd14_embedding zeros [1,1024]
+    - 輸出 rgb_pred -> (x+1)*127.5 -> resize 返原尺寸
+    - 彩色頁偵測保留原色；嘴唇藍/黑修正；對白框還原黑白清晰
+
+  升級功能：
+    1. 支援多張 JPG/PNG/WEBP/BMP、.ZIP/.CBZ（含 Deflate）、.EPUB（按 OPF spine 閱讀順序）、掃描式 .PDF
+    2. 純前端打包下載單一 .ZIP（避免手機／Chrome 擋連續多檔下載），另保留逐張下載與長按儲存
+    3. IndexedDB 本機快取兩個 .onnx 檔（共約 300MB），下次重開唔使重新下載
+    4. 自動判斷 crossOriginIsolated 安全設定 numThreads，並即時 dispose() 所有 Tensor 防止批量爆記憶體
+    5. 支援 WebGPU（可選，失敗自動 fallback 至 WASM）
+    6. 可選「參考圖色調微調」（後處理 Reinhard 風格色調融合；註：V6 模型本身無參考圖輸入層）
+    7. 互動前後對比滑桿、即時進度條與「停止」掣
+-->
+<style>
+  :root {
+    --bg: #0c1d20;
+    --surface: #152f35;
+    --surface-2: #1c3d45;
+    --border: #285058;
+    --text: #ebf2f0;
+    --muted: #8fb1ab;
+    --accent: #f5b942;
+    --accent-ink: #1a1200;
+    --ok: #38b583;
+    --err: #e86868;
+    --warn: #e59f45;
+    --radius: 16px;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0;
+    background: var(--bg); color: var(--text);
+    font-family: "PingFang TC", "Microsoft JhengHei", system-ui, -apple-system, sans-serif;
+    font-size: 14px; line-height: 1.5;
+  }
+  main { max-width: 980px; margin: 0 auto; padding: 14px 14px 48px; }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; padding-bottom: 12px; border-bottom: 1px solid var(--border);
+  }
+  h1 { font-size: 22px; margin: 0; letter-spacing: -0.01em; }
+  h2 { font-size: 15px; margin: 0 0 10px; display: flex; align-items: center; gap: 8px; }
+  .step {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 22px; height: 22px; border-radius: 999px;
+    background: var(--accent); color: var(--accent-ink);
+    font-size: 12px; font-weight: 800; flex-shrink: 0;
+  }
+  .dim { color: var(--muted); font-size: 12.5px; line-height: 1.55; margin: 4px 0 0; }
+  .warn-box {
+    margin-top: 8px; padding: 9px 11px; border-radius: 10px;
+    background: rgba(229, 159, 69, 0.12); border: 1px solid rgba(229, 159, 69, 0.35);
+    color: #f4d29d; font-size: 12.5px; line-height: 1.5;
+  }
+  .grid { display: grid; grid-template-columns: 1fr; gap: 14px; margin-top: 14px; }
+  @media (min-width: 820px) {
+    .grid-2 { grid-template-columns: 1fr 1fr; }
+  }
+  section {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 15px; margin-top: 14px;
+  }
+  .grid > section { margin-top: 0; }
+  button, .filebtn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    min-height: 40px; padding: 8px 16px; border: 0; border-radius: 999px;
+    background: var(--accent); color: var(--accent-ink);
+    font-size: 13.5px; font-weight: 700; cursor: pointer;
+    transition: opacity .15s, transform .08s; text-decoration: none;
+  }
+  button:active, .filebtn:active { transform: scale(0.97); }
+  button:disabled { opacity: .4; cursor: default; transform: none; }
+  .ghost {
+    background: var(--bg); color: var(--text); border: 1px solid var(--border); font-weight: 600;
+  }
+  .danger {
+    background: rgba(232, 104, 104, 0.15); color: #f6b3b3;
+    border: 1px solid rgba(232, 104, 104, 0.45);
+  }
+  .btn-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; align-items: center; }
+  select, input[type="range"] { accent-color: var(--accent); }
+  select {
+    min-height: 38px; font-size: 13.5px; border-radius: 10px; padding: 0 10px;
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+  }
+  input[type="file"] { display: none; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    background: var(--surface-2); border: 1px solid var(--border); color: var(--muted);
+  }
+  .pill.ok { color: #7ee2b8; border-color: rgba(56,181,131,.45); background: rgba(56,181,131,.12); }
+  .pill.err { color: #f7a7a7; border-color: rgba(232,104,104,.45); background: rgba(232,104,104,.12); }
+  .field-row {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 8px; margin-top: 8px;
+  }
+  .field-row label { font-size: 13px; color: var(--text); }
+  .check-row {
+    display: flex; flex-wrap: wrap; gap: 10px 16px; margin-top: 10px; font-size: 13px;
+  }
+  .check-row label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+  .check-row input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent); }
+  .dropzone {
+    margin-top: 10px; padding: 20px 14px; border-radius: 14px; text-align: center;
+    border: 2px dashed var(--border); background: var(--bg); cursor: pointer;
+    transition: border-color .15s;
+  }
+  .dropzone:hover, .dropzone.drag { border-color: var(--accent); }
+  .ref-box {
+    display: flex; align-items: center; gap: 12px; margin-top: 8px;
+    padding: 10px; border-radius: 12px; border: 1px solid var(--border); background: var(--bg);
+  }
+  #refThumb {
+    width: 60px; height: 60px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--surface-2); object-fit: cover; flex-shrink: 0;
+  }
+  .progress-wrap {
+    margin-top: 12px; background: var(--bg); border: 1px solid var(--border);
+    border-radius: 10px; padding: 10px 12px;
+  }
+  .progress-bar {
+    height: 8px; background: var(--surface-2); border-radius: 999px; overflow: hidden; margin-top: 6px;
+  }
+  .progress-fill {
+    height: 100%; width: 0%; background: var(--accent); transition: width .15s;
+  }
+  #log {
+    white-space: pre-wrap; word-break: break-word;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px; line-height: 1.55; margin-top: 10px; padding: 10px;
+    border-radius: 10px; background: var(--bg); border: 1px solid var(--border);
+    max-height: 160px; overflow-y: auto; color: #cde2dd;
+  }
+  .compare-stage {
+    position: relative; margin-top: 10px; border-radius: 12px; overflow: hidden;
+    border: 1px solid var(--border); background: #081214;
+    display: flex; align-items: center; justify-content: center;
+    min-height: 220px; padding: 8px;
+  }
+  .compare-inner {
+    position: relative; display: inline-block; max-width: 100%; user-select: none;
+    line-height: 0; border-radius: 6px; overflow: hidden; background: #fff;
+  }
+  .compare-inner img {
+    display: block; max-width: 100%; max-height: 68vh; width: auto; height: auto; pointer-events: none;
+  }
+  .compare-after {
+    position: absolute; inset: 0; pointer-events: none; clip-path: inset(0 0 0 50%);
+  }
+  .compare-after img { width: 100%; height: 100%; object-fit: contain; }
+  .compare-line {
+    position: absolute; top: 0; bottom: 0; left: 50%; width: 2px;
+    background: var(--accent); pointer-events: none; box-shadow: 0 0 6px rgba(0,0,0,.6);
+  }
+  .compare-range {
+    position: absolute; inset: 0; width: 100%; height: 100%; margin: 0;
+    background: transparent; -webkit-appearance: none; appearance: none; cursor: ew-resize;
+  }
+  .compare-range::-webkit-slider-thumb {
+    -webkit-appearance: none; width: 28px; height: 28px; border-radius: 999px;
+    background: var(--accent); border: 2px solid #fff; box-shadow: 0 2px 8px rgba(0,0,0,.45);
+  }
+  .badge-lbl {
+    position: absolute; top: 8px; padding: 2px 8px; border-radius: 6px;
+    background: rgba(0,0,0,.62); color: #fff; font-size: 11px; line-height: 1.4; pointer-events: none;
+  }
+  .queue-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(145px, 1fr));
+    gap: 10px; margin-top: 12px;
+  }
+  .qcard {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 12px;
+    overflow: hidden; cursor: pointer; transition: border-color .15s;
+  }
+  .qcard.active { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(245,185,66,.35); }
+  .qthumb-wrap { position: relative; aspect-ratio: 3 / 4; background: #fff; overflow: hidden; }
+  .qthumb-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .qstatus {
+    position: absolute; top: 6px; left: 6px; padding: 2px 7px; border-radius: 6px;
+    font-size: 11px; font-weight: 700; background: rgba(0,0,0,.68); color: #fff;
+  }
+  .qstatus.done { background: var(--ok); color: #062115; }
+  .qstatus.run { background: var(--accent); color: var(--accent-ink); }
+  .qstatus.err { background: var(--err); color: #fff; }
+  .qdel {
+    position: absolute; top: 6px; right: 6px; width: 22px; height: 22px; min-height: 0; padding: 0;
+    border-radius: 999px; background: rgba(0,0,0,.65); color: #fff; font-size: 13px; font-weight: 700;
+  }
+  .qfoot { padding: 7px 8px; }
+  .qname { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .qmeta {
+    display: flex; align-items: center; justify-content: space-between;
+    margin-top: 4px; font-size: 11px; color: var(--muted);
+  }
+  .qmeta a { color: var(--accent); font-weight: 700; text-decoration: none; }
+  .grade-box {
+    margin-top: 10px; padding: 11px; border-radius: 12px;
+    border: 1px solid var(--border); background: var(--bg);
+  }
+  .preset-row {
+    display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px;
+  }
+  .preset-chip {
+    min-height: 30px; padding: 4px 11px; font-size: 12px; font-weight: 600;
+    border-radius: 999px; background: var(--surface); color: var(--text);
+    border: 1px solid var(--border); cursor: pointer;
+  }
+  .preset-chip.active {
+    background: var(--accent); color: var(--accent-ink); border-color: var(--accent);
+  }
+  .grade-grid {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px;
+  }
+  @media (max-width: 480px) {
+    .grade-grid { grid-template-columns: 1fr; }
+  }
+  .grade-item label {
+    display: flex; justify-content: space-between; font-size: 12px;
+    color: var(--muted); margin-bottom: 2px;
+  }
+  .grade-item label strong { color: var(--text); font-weight: 600; }
+  .grade-item input[type="range"] { width: 100%; margin: 0; }
+  .hidden { display: none !important; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  footer { margin-top: 22px; text-align: center; }
+  footer a { color: var(--accent); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>Light 上色 V6 批量版</h1>
+      <p class="dim">Manga Light Colorizer V6 純本地瀏覽器推論・支援 <strong>JPG / PNG / ZIP / CBZ / EPUB / 掃描式 PDF</strong>・零伺服器上傳</p>
+    </div>
+    <span id="modelPill" class="pill">模型未載入</span>
+  </header>
+
+  <div class="grid grid-2">
+    <!-- 1. 模型載入與快取 -->
+    <section>
+      <h2><span class="step">1</span>載入 V6 模型（約 300MB）</h2>
+      <div class="field-row">
+        <label for="providerSelect">執行後端</label>
+        <select id="providerSelect">
+          <option value="wasm" selected>WASM（最穩定）</option>
+          <option value="webgpu">WebGPU 優先（較快，失敗轉 WASM）</option>
+        </select>
+      </div>
+      <div class="btn-row">
+        <button id="loadUrlBtn" type="button">由 Hugging Face 下載</button>
+        <button id="loadCacheBtn" type="button" class="ghost hidden">從快取載入（免重下）</button>
+        <button id="clearCacheBtn" type="button" class="ghost hidden">清除快取</button>
+      </div>
+      <div class="btn-row">
+        <label class="filebtn ghost">揀 v6_sam_encoder.onnx
+          <input id="samFile" type="file" accept=".onnx" />
+        </label>
+        <label class="filebtn ghost">揀 v6_generator.onnx
+          <input id="genFile" type="file" accept=".onnx" />
+        </label>
+        <button id="loadFileBtn" type="button" class="ghost" disabled>用本機檔載入</button>
+      </div>
+      <p class="dim" id="modelState">未載入。第一次下載後會自動快取喺瀏覽器 IndexedDB，下次開唔使再下載 300MB。</p>
+      <div class="warn-box hidden" id="mobileWarn">
+        偵測到手機／窄螢幕：建議用 <strong>512px</strong> 解像度並分批處理（每次 5–10 頁），減少瀏覽器爆記憶體機會。
+      </div>
+    </section>
+
+    <!-- 2. 推論設定、色彩增強與可選參考圖色調微調 -->
+    <section>
+      <h2><span class="step">2</span>色彩增強 &amp; 推論設定</h2>
+      <div class="field-row">
+        <label for="inferSize">推論解像度</label>
+        <select id="inferSize">
+          <option value="512">512 快（訓練解像度，省記憶體）</option>
+          <option value="640" selected>640 平衡</option>
+          <option value="768">768 細緻（較慢、食記憶體）</option>
+        </select>
+      </div>
+      <div class="check-row">
+        <label><input id="optSkipColor" type="checkbox" checked /> 略過彩色頁</label>
+        <label><input id="optFixMouth" type="checkbox" checked /> 嘴唇藍/黑修正</label>
+        <label><input id="optDialogue" type="checkbox" checked /> 對白框還原黑白</label>
+      </div>
+
+      <!-- 專治 V6 偏暗偏淡：即時後處理調色（免重跑 AI 模型） -->
+      <div class="grade-box">
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:6px; margin-bottom:8px;">
+          <span style="font-size:12.5px; font-weight:700;">色彩增強（專治偏暗偏淡・即時生效）</span>
+          <button id="applyGradeAllBtn" type="button" class="ghost" style="min-height:26px; padding:2px 10px; font-size:11.5px;" disabled>套用到全部已完成頁</button>
+        </div>
+        <div class="preset-row">
+          <button type="button" class="preset-chip active" data-gpreset="vivid">鮮明通透</button>
+          <button type="button" class="preset-chip" data-gpreset="pastel">柔美粉彩</button>
+          <button type="button" class="preset-chip" data-gpreset="cinema">電影濃彩</button>
+          <button type="button" class="preset-chip" data-gpreset="raw">原味 V6</button>
+        </div>
+        <div class="grade-grid">
+          <div class="grade-item">
+            <label><span>中間調提亮 (Gamma)</span><strong id="gGammaVal" class="mono">1.14</strong></label>
+            <input id="gGamma" type="range" min="85" max="145" value="114" />
+          </div>
+          <div class="grade-item">
+            <label><span>自然鮮豔 (Vibrance)</span><strong id="gVibVal" class="mono">+42%</strong></label>
+            <input id="gVib" type="range" min="0" max="100" value="42" />
+          </div>
+          <div class="grade-item">
+            <label><span>整體飽和 (Saturation)</span><strong id="gSatVal" class="mono">+18%</strong></label>
+            <input id="gSat" type="range" min="-20" max="80" value="18" />
+          </div>
+          <div class="grade-item">
+            <label><span>對比 / 黑線紮實</span><strong id="gConVal" class="mono">+10%</strong></label>
+            <input id="gCon" type="range" min="-15" max="40" value="10" />
+          </div>
+          <div class="grade-item" style="grid-column: 1 / -1;">
+            <label><span>暖色平衡（消除偏冷灰）</span><strong id="gWarmVal" class="mono">+4</strong></label>
+            <input id="gWarm" type="range" min="-25" max="25" value="4" />
+          </div>
+        </div>
+      </div>
+
+      <div class="ref-box">
+        <canvas id="refThumb" width="96" height="96"></canvas>
+        <div style="flex:1; min-width:0;">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+            <span id="refName" style="font-size:12.5px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">未揀參考圖（可選色調遷移）</span>
+            <label class="filebtn ghost" style="min-height:30px; padding:4px 10px; font-size:12px;">揀參考圖
+              <input id="refFile" type="file" accept="image/*" />
+            </label>
+          </div>
+          <div class="field-row" style="margin-top:6px;">
+            <span class="dim" style="margin:0;">參考色調強度：<strong id="refStrVal" class="mono">0%</strong></span>
+            <button id="clearRefBtn" type="button" class="ghost hidden" style="min-height:24px; padding:2px 8px; font-size:11px;">清除</button>
+          </div>
+          <input id="refStrength" type="range" min="0" max="80" value="0" style="width:100%;" />
+        </div>
+      </div>
+      <p class="dim">點解原本 V6 會偏暗？因為純瀏覽器版傳入全零 <code>wd14_embedding</code>（冇語意標籤提示），輸出色偏保守。上面「鮮明通透」預設會自動提亮中間調、保護膚色並拉高自然飽和度，且唔影響純黑線條同黑白對白框。</p>
+    </section>
+  </div>
+
+  <!-- 3. 批量上載與執行 -->
+  <section>
+    <h2><span class="step">3</span>批量上載 &amp; 自動上色</h2>
+    <label id="dropZone" class="dropzone" for="batchFiles" style="display:block;">
+      <div style="font-size:15px; font-weight:700;">撳呢度揀檔案，或者直接拖入視窗</div>
+      <p class="dim" style="margin-top:4px;">
+        支援多張 <strong>JPG / PNG / WEBP / BMP</strong>、<strong>.ZIP / .CBZ</strong>、<strong>.EPUB</strong>（按閱讀順序抽圖）及掃描式 <strong>.PDF</strong>
+      </p>
+      <input id="batchFiles" type="file" multiple accept="image/*,.zip,.cbz,.epub,.pdf,application/zip,application/epub+zip,application/pdf" />
+    </label>
+    <p id="pdfHint" class="warn-box hidden"></p>
+
+    <div class="btn-row">
+      <button id="runAllBtn" type="button" disabled>開始批量上色</button>
+      <button id="stopBtn" type="button" class="danger hidden">停止</button>
+      <button id="downloadZipBtn" type="button" class="ghost" disabled>打包下載全部 (.ZIP)</button>
+      <button id="clearQueueBtn" type="button" class="ghost" disabled>清空佇列</button>
+      <span id="queueSummary" class="dim mono" style="margin:0 0 0 auto;">0 頁</span>
+    </div>
+
+    <div id="progressWrap" class="progress-wrap hidden">
+      <div style="display:flex; justify-content:space-between; font-size:12.5px;">
+        <span id="progressText">準備中…</span>
+        <span id="progressPct" class="mono">0%</span>
+      </div>
+      <div class="progress-bar"><div id="progressFill" class="progress-fill"></div></div>
+    </div>
+
+    <div id="log">等待載入模型或上載漫畫檔案…</div>
+  </section>
+
+  <!-- 4. 前後對比預覽 -->
+  <section id="previewSection" class="hidden">
+    <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px;">
+      <h2 style="margin:0;"><span class="step">4</span>前後對比：<span id="previewTitle" style="font-weight:600;"></span></h2>
+      <div class="btn-row" style="margin:0;">
+        <button id="rerunOneBtn" type="button" class="ghost" style="min-height:34px; padding:4px 12px; font-size:12.5px;">重跑呢頁</button>
+        <a id="downloadOneBtn" class="filebtn" style="min-height:34px; padding:4px 12px; font-size:12.5px;" download>下載呢頁</a>
+      </div>
+    </div>
+    <p class="dim" id="previewMeta"></p>
+    <div class="compare-stage">
+      <div class="compare-inner">
+        <img id="imgBefore" alt="原稿" />
+        <div class="compare-after" id="afterWrap"><img id="imgAfter" alt="上色後" /></div>
+        <div class="compare-line" id="compareLine"></div>
+        <span class="badge-lbl" style="left:8px;">原稿</span>
+        <span class="badge-lbl" style="right:8px;">上色後</span>
+        <input id="compareSlider" class="compare-range" type="range" min="0" max="100" value="50" aria-label="前後對比滑桿" />
+      </div>
+    </div>
+  </section>
+
+  <!-- 5. 頁面佇列與成品清單 -->
+  <section id="queueSection" class="hidden">
+    <h2><span class="step">5</span>頁面佇列與成品（手機可長按單張圖儲存）</h2>
+    <div id="queueGrid" class="queue-grid"></div>
+  </section>
+
+  <footer class="dim">
+    模型：Manga Light Colorizer V6 by sharky172（CC BY-NC-SA 4.0，非商用）·
+    <a href="https://huggingface.co/sharky172/manga-light-colorizer" target="_blank" rel="noopener">Hugging Face 模型頁面</a>
+  </footer>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
+<script>
+"use strict";
+
+const SAM_URL = "https://huggingface.co/sharky172/manga-light-colorizer/resolve/main/models/v6_sam_encoder.onnx";
+const GEN_URL = "https://huggingface.co/sharky172/manga-light-colorizer/resolve/main/models/v6_generator.onnx";
+const IDB_NAME = "manga-light-v6-cache";
+const IDB_STORE = "models";
+
+const state = {
+  samSession: null,
+  genSession: null,
+  activeProvider: "",
+  pages: [],       // { id, name, fileBlob, origUrl, outUrl, outBlob, status, meta, seconds, w, h }
+  selectedId: null,
+  nextId: 1,
+  busy: false,
+  stopRequested: false,
+  refStats: null,  // { meanR, meanG, meanB, stdR, stdG, stdB }
+  refStrength: 0,
+  gradePreset: "vivid",
+  grade: { gamma: 1.14, vibrance: 0.42, saturation: 0.18, contrast: 0.10, warmth: 4 }
+};
+
+const GRADE_PRESETS = {
+  vivid:  { label: "鮮明通透", gamma: 1.14, vibrance: 0.42, saturation: 0.18, contrast: 0.10, warmth: 4 },
+  pastel: { label: "柔美粉彩", gamma: 1.22, vibrance: 0.30, saturation: 0.08, contrast: 0.04, warmth: 6 },
+  cinema: { label: "電影濃彩", gamma: 1.06, vibrance: 0.50, saturation: 0.24, contrast: 0.16, warmth: 2 },
+  raw:    { label: "原味 V6",  gamma: 1.00, vibrance: 0.00, saturation: 0.00, contrast: 0.00, warmth: 0 }
+};
+
+function el(id) { return document.getElementById(id); }
+function clip255(v) { return v < 0 ? 0 : (v > 255 ? 255 : v); }
+function naturalCompare(a, b) {
+  return a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
+}
+function log(msg) {
+  const box = el("log");
+  const t = new Date().toLocaleTimeString("zh-HK", { hour12: false });
+  box.textContent += `[${t}] ${msg}\n`;
+  box.scrollTop = box.scrollHeight;
+}
+function setModelPill(text, cls) {
+  const p = el("modelPill");
+  p.textContent = text;
+  p.className = "pill" + (cls ? " " + cls : "");
+}
+
+/* ---------- 裝置提示 ---------- */
+if (/iPhone|iPad|iPod|Android/i.test(navigator.userAgent) || window.innerWidth < 640) {
+  el("mobileWarn").classList.remove("hidden");
+  el("inferSize").value = "512";
+}
+
+/* ---------- IndexedDB 模型快取（免重複下載 300MB） ---------- */
+function openIDB() {
+  return new Promise((resolve, reject) => {
+    if (!window.indexedDB) { reject(new Error("無 IndexedDB")); return; }
+    const req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains(IDB_STORE)) {
+        req.result.createObjectStore(IDB_STORE);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+async function idbGet(key) {
+  const db = await openIDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, "readonly");
+    const req = tx.objectStore(IDB_STORE).get(key);
+    req.onsuccess = () => resolve(req.result || null);
+    req.onerror = () => reject(req.error);
+  });
+}
+async function idbSet(key, val) {
+  const db = await openIDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, "readwrite");
+    const req = tx.objectStore(IDB_STORE).put(val, key);
+    req.onsuccess = () => resolve();
+    req.onerror = () => reject(req.error);
+  });
+}
+async function idbClear() {
+  const db = await openIDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, "readwrite");
+    const req = tx.objectStore(IDB_STORE).clear();
+    req.onsuccess = () => resolve();
+    req.onerror = () => reject(req.error);
+  });
+}
+async function checkCacheUI() {
+  try {
+    const s = await idbGet("sam");
+    const g = await idbGet("gen");
+    const has = !!(s && g);
+    el("loadCacheBtn").classList.toggle("hidden", !has);
+    el("clearCacheBtn").classList.toggle("hidden", !has);
+    if (has && !state.samSession) {
+      el("modelState").textContent = "偵測到瀏覽器已快取 V6 模型，可按「從快取載入」免重新下載。";
+    }
+  } catch (_) {}
+}
+
+/* ---------- 模型下載與 Session 建立 ---------- */
+async function fetchWithProgress(url, label) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`${label} 下載失敗（HTTP ${res.status}）`);
+  const total = Number(res.headers.get("content-length") || 0);
+  const reader = res.body.getReader();
+  const chunks = [];
+  let got = 0, lastPct = -1;
+  for (;;) {
+    const part = await reader.read();
+    if (part.done) break;
+    chunks.push(part.value);
+    got += part.value.length;
+    if (total > 0) {
+      const pct = Math.floor((got / total) * 100);
+      if (pct !== lastPct && pct % 5 === 0) {
+        lastPct = pct;
+        el("modelState").textContent = `下載緊 ${label}… ${pct}% (${(got / 1048576).toFixed(0)}/${(total / 1048576).toFixed(0)} MB)`;
+      }
+    }
+  }
+  const bytes = new Uint8Array(got);
+  let off = 0;
+  for (const ch of chunks) { bytes.set(ch, off); off += ch.length; }
+  return bytes;
+}
+
+function checkOrtReady() {
+  if (typeof ort === "undefined") {
+    const inFrame = (function () { try { return window.self !== window.top; } catch (_) { return true; } })();
+    setModelPill("環境受限", "err");
+    const reason = inFrame
+      ? "目前喺預覽框（沙盒環境）入面，外部 JS 同 Hugging Face 被安全策略攔截。請先下載呢個 .html 檔，再用電腦 Chrome（或手機瀏覽器）直接打開！"
+      : "未能載入 onnxruntime-web（cdn.jsdelivr.net）。請檢查網絡連線、廣告攔截器或防毒設定後重新整理。";
+    el("modelState").textContent = "載入失敗：" + reason;
+    log("環境檢查：" + reason);
+    return false;
+  }
+  return true;
+}
+
+function configureOrt() {
+  ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/";
+  ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 1) : 1;
+}
+
+async function createOneSession(bytes, label, providers) {
+  el("modelState").textContent = `建立 ${label} session（${providers.join(" → ")}）…`;
+  return await ort.InferenceSession.create(bytes, { executionProviders: providers });
+}
+
+async function buildSessionPair(loadSamFn, loadGenFn, saveToCache) {
+  if (!checkOrtReady()) throw new Error("onnxruntime-web 未載入");
+  configureOrt();
+
+  const wantWebGpu = el("providerSelect").value === "webgpu" && !!navigator.gpu;
+  let providers = wantWebGpu ? ["webgpu", "wasm"] : ["wasm"];
+
+  setModelPill("載入中…");
+  let samBytes = await loadSamFn();
+  if (!samBytes || samBytes.byteLength < 1024) throw new Error("SAM 模型檔大小異常（可能下載唔完整）");
+  if (saveToCache) {
+    try { await idbSet("sam", samBytes); } catch (ce) { log("SAM 快取略過：" + (ce.message || ce)); }
+  }
+
+  try {
+    state.samSession = await createOneSession(samBytes, "SAM encoder", providers);
+    state.activeProvider = wantWebGpu ? "WebGPU/WASM" : "WASM";
+  } catch (err) {
+    if (wantWebGpu) {
+      log(`SAM WebGPU 啟動失敗（${err.message}），自動改用 WASM…`);
+      providers = ["wasm"];
+      state.samSession = await createOneSession(samBytes, "SAM encoder", providers);
+      state.activeProvider = "WASM";
+    } else {
+      throw new Error(`SAM session 建立失敗：${err.message || err}`);
+    }
+  }
+  samBytes = null;
+
+  let genBytes = await loadGenFn();
+  if (!genBytes || genBytes.byteLength < 1024) throw new Error("Generator 模型檔大小異常（可能下載唔完整）");
+  if (saveToCache) {
+    try { await idbSet("gen", genBytes); log("模型已快取到 IndexedDB。"); } catch (ce) { log("Generator 快取略過：" + (ce.message || ce)); }
+  }
+
+  try {
+    state.genSession = await createOneSession(genBytes, "Generator", providers);
+  } catch (err) {
+    if (providers[0] === "webgpu") {
+      log(`Generator WebGPU 啟動失敗（${err.message}），自動改用 WASM…`);
+      providers = ["wasm"];
+      state.genSession = await createOneSession(genBytes, "Generator", providers);
+      state.activeProvider = "WASM";
+    } else {
+      throw new Error(`Generator session 建立失敗：${err.message || err}`);
+    }
+  }
+  genBytes = null;
+
+  await checkCacheUI();
+  setModelPill(`已載入 (${state.activeProvider})`, "ok");
+  el("modelState").textContent = `模型已就緒（後端：${state.activeProvider}，threads: ${ort.env.wasm.numThreads}），可以上載檔案開始上色。`;
+  log(`模型載入完成（${state.activeProvider}）。`);
+  updateButtons();
+}
+
+el("loadUrlBtn").addEventListener("click", async function () {
+  if (!checkOrtReady()) return;
+  this.disabled = true;
+  try {
+    await buildSessionPair(
+      () => fetchWithProgress(SAM_URL, "v6_sam_encoder.onnx"),
+      () => fetchWithProgress(GEN_URL, "v6_generator.onnx"),
+      true
+    );
+  } catch (e) {
+    setModelPill("載入失敗", "err");
+    const msg = e.message || String(e);
+    el("modelState").textContent = "載入失敗：" + msg + "（若瀏覽器無法直連 Hugging Face，可手動下載兩個 .onnx 檔再用本機檔載入）";
+    log("模型載入失敗：" + msg);
+    this.disabled = false;
+  }
+});
+
+el("loadCacheBtn").addEventListener("click", async function () {
+  if (!checkOrtReady()) return;
+  this.disabled = true;
+  try {
+    el("modelState").textContent = "從 IndexedDB 讀取快取模型…";
+    await buildSessionPair(
+      async () => { const b = await idbGet("sam"); if (!b) throw new Error("找不到 SAM 快取"); return b; },
+      async () => { const b = await idbGet("gen"); if (!b) throw new Error("找不到 Generator 快取"); return b; },
+      false
+    );
+  } catch (e) {
+    setModelPill("讀取快取失敗", "err");
+    const msg = e.message || String(e);
+    el("modelState").textContent = "快取讀取失敗：" + msg + "（建議按「清除快取」後重試）";
+    log("快取讀取失敗：" + msg);
+    this.disabled = false;
+  }
+});
+
+el("clearCacheBtn").addEventListener("click", async () => {
+  try { await idbClear(); } catch (_) {}
+  await checkCacheUI();
+  log("已清除瀏覽器模型快取。");
+  el("modelState").textContent = "已清除快取，如未載入請重新下載或揀本機檔。";
+});
+
+function refreshFileBtn() {
+  el("loadFileBtn").disabled = !(el("samFile").files[0] && el("genFile").files[0]);
+}
+el("samFile").addEventListener("change", refreshFileBtn);
+el("genFile").addEventListener("change", refreshFileBtn);
+el("loadFileBtn").addEventListener("click", async function () {
+  if (!checkOrtReady()) return;
+  this.disabled = true;
+  try {
+    await buildSessionPair(
+      async () => new Uint8Array(await el("samFile").files[0].arrayBuffer()),
+      async () => new Uint8Array(await el("genFile").files[0].arrayBuffer()),
+      true
+    );
+  } catch (e) {
+    setModelPill("載入失敗", "err");
+    const msg = e.message || String(e);
+    el("modelState").textContent = "載入失敗：" + msg;
+    log("本機模型載入失敗：" + msg);
+    this.disabled = false;
+  }
+});
+
+/* ---------- 參考圖色調統計（可選後處理） ---------- */
+el("refFile").addEventListener("change", async (e) => {
+  const f = e.target.files[0];
+  e.target.value = "";
+  if (!f) return;
+  try {
+    const bmp = await createImageBitmap(f);
+    const thumb = el("refThumb"), tctx = thumb.getContext("2d");
+    tctx.clearRect(0, 0, thumb.width, thumb.height);
+    const s = Math.max(thumb.width / bmp.width, thumb.height / bmp.height);
+    tctx.drawImage(bmp, (thumb.width - bmp.width * s) / 2, (thumb.height - bmp.height * s) / 2, bmp.width * s, bmp.height * s);
+
+    const w = 96, h = 96;
+    const tmp = makeCanvas(w, h), ctx = tmp.getContext("2d");
+    ctx.drawImage(bmp, 0, 0, w, h);
+    bmp.close();
+    const d = ctx.getImageData(0, 0, w, h).data;
+    let sr = 0, sg = 0, sb = 0, n = w * h;
+    for (let i = 0; i < d.length; i += 4) { sr += d[i]; sg += d[i + 1]; sb += d[i + 2]; }
+    const mr = sr / n, mg = sg / n, mb = sb / n;
+    let vr = 0, vg = 0, vb = 0;
+    for (let i = 0; i < d.length; i += 4) {
+      vr += (d[i] - mr) ** 2; vg += (d[i + 1] - mg) ** 2; vb += (d[i + 2] - mb) ** 2;
+    }
+    state.refStats = {
+      meanR: mr, meanG: mg, meanB: mb,
+      stdR: Math.max(12, Math.sqrt(vr / n)),
+      stdG: Math.max(12, Math.sqrt(vg / n)),
+      stdB: Math.max(12, Math.sqrt(vb / n))
+    };
+    el("refName").textContent = f.name;
+    el("clearRefBtn").classList.remove("hidden");
+    if (state.refStrength === 0) {
+      el("refStrength").value = "35";
+      state.refStrength = 0.35;
+      el("refStrVal").textContent = "35%";
+    }
+    log(`已載入參考圖色調：${f.name}`);
+  } catch (err) {
+    log("參考圖讀取失敗：" + err.message);
+  }
+});
+el("refStrength").addEventListener("input", (e) => {
+  state.refStrength = Number(e.target.value) / 100;
+  el("refStrVal").textContent = `${e.target.value}%`;
+});
+el("clearRefBtn").addEventListener("click", () => {
+  state.refStats = null;
+  state.refStrength = 0;
+  el("refStrength").value = "0";
+  el("refStrVal").textContent = "0%";
+  el("refName").textContent = "未揀參考圖（純 V6 原色）";
+  el("clearRefBtn").classList.add("hidden");
+  const th = el("refThumb");
+  th.getContext("2d").clearRect(0, 0, th.width, th.height);
+  scheduleLiveRegrade();
+});
+
+function applyRefMoodTransfer(ctx, w, h) {
+  if (!state.refStats || state.refStrength <= 0.001) return;
+  const img = ctx.getImageData(0, 0, w, h), d = img.data, n = w * h;
+  let sr = 0, sg = 0, sb = 0;
+  for (let i = 0; i < d.length; i += 4) { sr += d[i]; sg += d[i + 1]; sb += d[i + 2]; }
+  const mr = sr / n, mg = sg / n, mb = sb / n;
+  let vr = 0, vg = 0, vb = 0;
+  for (let i = 0; i < d.length; i += 4) {
+    vr += (d[i] - mr) ** 2; vg += (d[i + 1] - mg) ** 2; vb += (d[i + 2] - mb) ** 2;
+  }
+  const sR = Math.max(12, Math.sqrt(vr / n));
+  const sG = Math.max(12, Math.sqrt(vg / n));
+  const sB = Math.max(12, Math.sqrt(vb / n));
+  const st = state.refStats, k = state.refStrength;
+  const rScale = Math.min(1.5, Math.max(0.65, st.stdR / sR));
+  const gScale = Math.min(1.5, Math.max(0.65, st.stdG / sG));
+  const bScale = Math.min(1.5, Math.max(0.65, st.stdB / sB));
+  for (let i = 0; i < d.length; i += 4) {
+    // 保留極暗線條同極白區域，只遷移色彩氛圍
+    const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    const mask = lum < 35 ? 0 : (lum > 240 ? (255 - lum) / 15 : 1);
+    const wgt = k * mask;
+    if (wgt <= 0) continue;
+    const tr = clip255((d[i] - mr) * rScale + st.meanR);
+    const tg = clip255((d[i + 1] - mg) * gScale + st.meanG);
+    const tb = clip255((d[i + 2] - mb) * bScale + st.meanB);
+    d[i]     = clip255(d[i] * (1 - wgt) + tr * wgt);
+    d[i + 1] = clip255(d[i + 1] * (1 - wgt) + tg * wgt);
+    d[i + 2] = clip255(d[i + 2] * (1 - wgt) + tb * wgt);
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
+/* ---------- 色彩增強後處理（專治 V6 偏暗偏淡） ---------- */
+function isGradeNeutral() {
+  const g = state.grade;
+  return Math.abs(g.gamma - 1) < 0.005 && Math.abs(g.vibrance) < 0.005 &&
+         Math.abs(g.saturation) < 0.005 && Math.abs(g.contrast) < 0.005 &&
+         Math.abs(g.warmth) < 0.5;
+}
+function getGradeSummary() {
+  if (state.gradePreset && GRADE_PRESETS[state.gradePreset] && state.gradePreset !== "raw") {
+    return GRADE_PRESETS[state.gradePreset].label;
+  }
+  return isGradeNeutral() ? "原味 V6" : "自訂調色";
+}
+function enhanceColorCanvas(ctx, w, h) {
+  const g = state.grade;
+  if (isGradeNeutral()) return;
+
+  const img = ctx.getImageData(0, 0, w, h), d = img.data;
+  // 預先計算 Gamma + S-curve 對比 LUT（保持極黑線條紮實，提亮中間調）
+  const invGamma = 1 / Math.max(0.5, g.gamma);
+  const lut = new Uint8ClampedArray(256);
+  const conFactor = 1 + g.contrast;
+  for (let i = 0; i < 256; i++) {
+    let v = Math.pow(i / 255, invGamma) * 255;
+    if (g.contrast !== 0) {
+      // 以 128 為軸調整對比，並保護 0..24 深黑墨線免變灰
+      const darkGuard = i < 32 ? i / 32 : 1;
+      const cv = (v - 128) * conFactor + 128;
+      v = v * (1 - darkGuard) + cv * darkGuard;
+    }
+    lut[i] = clip255(v);
+  }
+
+  const vib = g.vibrance;
+  const satMult = 1 + g.saturation;
+  const warm = g.warmth;
+
+  for (let i = 0; i < d.length; i += 4) {
+    let r = lut[d[i]];
+    let gr = lut[d[i + 1]];
+    let b = lut[d[i + 2]];
+
+    const lum = 0.299 * r + 0.587 * gr + 0.114 * b;
+    // 只喺中間調微調暖色平衡，避免死黑/純白偏黃
+    if (warm !== 0 && lum > 24 && lum < 248) {
+      const mw = Math.sin(Math.min(1, Math.max(0, (lum - 24) / 224)) * Math.PI);
+      r = clip255(r + warm * mw);
+      b = clip255(b - warm * 0.85 * mw);
+    }
+
+    // 整體飽和 + 自然飽和（Vibrance：優先拉高偏淡灰嘅像素，同時保護膚色避免變螢光橙）
+    const mx = Math.max(r, gr, b), mn = Math.min(r, gr, b);
+    const curSat = mx > 0 ? (mx - mn) / mx : 0;
+    const isSkinLike = (r > 95 && r > gr && gr > b && (r - b) > 18);
+    const vibBoost = vib * (1 - curSat) * (isSkinLike ? 0.55 : 1.0);
+    const totalSat = Math.max(0, satMult + vibBoost);
+
+    if (totalSat !== 1 && lum > 18) {
+      const luma = 0.299 * r + 0.587 * gr + 0.114 * b;
+      // 高光白底區略收斂避免雜訊偏色
+      const hiGuard = luma > 240 ? (255 - luma) / 15 : 1;
+      const effSat = 1 + (totalSat - 1) * hiGuard;
+      r = luma + (r - luma) * effSat;
+      gr = luma + (gr - luma) * effSat;
+      b = luma + (b - luma) * effSat;
+    }
+
+    d[i]     = clip255(r);
+    d[i + 1] = clip255(gr);
+    d[i + 2] = clip255(b);
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
+function syncGradeUI() {
+  const g = state.grade;
+  el("gGamma").value = Math.round(g.gamma * 100);
+  el("gGammaVal").textContent = g.gamma.toFixed(2);
+  const vp = Math.round(g.vibrance * 100);
+  el("gVib").value = vp;
+  el("gVibVal").textContent = (vp >= 0 ? "+" : "") + vp + "%";
+  const sp = Math.round(g.saturation * 100);
+  el("gSat").value = sp;
+  el("gSatVal").textContent = (sp >= 0 ? "+" : "") + sp + "%";
+  const cp = Math.round(g.contrast * 100);
+  el("gCon").value = cp;
+  el("gConVal").textContent = (cp >= 0 ? "+" : "") + cp + "%";
+  el("gWarm").value = g.warmth;
+  el("gWarmVal").textContent = (g.warmth > 0 ? "+" : "") + g.warmth;
+  document.querySelectorAll(".preset-chip").forEach(btn => {
+    btn.classList.toggle("active", btn.dataset.gpreset === state.gradePreset);
+  });
+}
+
+let regradeTimer = null;
+function scheduleLiveRegrade() {
+  clearTimeout(regradeTimer);
+  regradeTimer = setTimeout(async () => {
+    const p = state.pages.find(x => x.id === state.selectedId);
+    if (p && p.status === "done" && p.rawBlob && !p.isColorPage && !state.busy) {
+      await applyPostGradeToPage(p);
+      renderPreview();
+      renderQueue();
+    }
+  }, 60);
+}
+
+async function applyPostGradeToPage(page) {
+  if (!page.rawBlob || page.isColorPage) return;
+  const rawBmp = await createImageBitmap(page.rawBlob);
+  const origBmp = await createImageBitmap(page.fileBlob);
+  const w = rawBmp.width, h = rawBmp.height;
+  const result = makeCanvas(w, h), rCtx = result.getContext("2d");
+  rCtx.drawImage(rawBmp, 0, 0);
+  rawBmp.close();
+
+  enhanceColorCanvas(rCtx, w, h);
+  if (state.refStats && state.refStrength > 0.001) applyRefMoodTransfer(rCtx, w, h);
+  if (el("optDialogue").checked) {
+    const origC = makeCanvas(w, h), oCtx = origC.getContext("2d");
+    oCtx.fillStyle = "#ffffff"; oCtx.fillRect(0, 0, w, h);
+    oCtx.drawImage(origBmp, 0, 0, w, h);
+    restoreDialogue(grayOf(oCtx, w, h), rCtx, w, h);
+  }
+  origBmp.close();
+
+  const blob = await new Promise(res => result.toBlob(res, "image/jpeg", 0.92));
+  if (page.outUrl && page.outUrl !== page.origUrl) URL.revokeObjectURL(page.outUrl);
+  page.outBlob = blob;
+  page.outUrl = URL.createObjectURL(blob);
+  const refTag = (state.refStats && state.refStrength > 0.001) ? ` + 參考色調 ${Math.round(state.refStrength * 100)}%` : "";
+  page.meta = `${page.inferSize || ""}px · ${getGradeSummary()}${refTag} · ${page.seconds.toFixed(1)} 秒`;
+}
+
+document.querySelectorAll(".preset-chip").forEach(btn => {
+  btn.addEventListener("click", () => {
+    const key = btn.dataset.gpreset;
+    const preset = GRADE_PRESETS[key];
+    if (!preset) return;
+    state.gradePreset = key;
+    state.grade = {
+      gamma: preset.gamma, vibrance: preset.vibrance,
+      saturation: preset.saturation, contrast: preset.contrast, warmth: preset.warmth
+    };
+    syncGradeUI();
+    scheduleLiveRegrade();
+  });
+});
+["gGamma", "gVib", "gSat", "gCon", "gWarm"].forEach(id => {
+  el(id).addEventListener("input", () => {
+    state.gradePreset = "";
+    state.grade = {
+      gamma: Number(el("gGamma").value) / 100,
+      vibrance: Number(el("gVib").value) / 100,
+      saturation: Number(el("gSat").value) / 100,
+      contrast: Number(el("gCon").value) / 100,
+      warmth: Number(el("gWarm").value)
+    };
+    syncGradeUI();
+    scheduleLiveRegrade();
+  });
+});
+el("optDialogue").addEventListener("change", () => scheduleLiveRegrade());
+el("refStrength").addEventListener("change", () => scheduleLiveRegrade());
+
+el("applyGradeAllBtn").addEventListener("click", async () => {
+  const targets = state.pages.filter(p => p.status === "done" && p.rawBlob && !p.isColorPage);
+  if (!targets.length || state.busy) return;
+  state.busy = true; updateButtons();
+  log(`套用調色（${getGradeSummary()}）到全部 ${targets.length} 頁…`);
+  for (const p of targets) {
+    await applyPostGradeToPage(p);
+  }
+  state.busy = false;
+  renderPreview();
+  renderQueue();
+  updateButtons();
+  log("全部頁面調色更新完成。");
+});
+
+/* ---------- Pure-JS ZIP / CBZ / EPUB 解壓 ---------- */
+function resolveZipPath(baseDir, relPath) {
+  const clean = decodeURIComponent(relPath.split("#")[0].split("?")[0]).replace(/\\/g, "/");
+  if (clean.startsWith("/")) return clean.slice(1);
+  const parts = (baseDir ? baseDir.split("/") : []).concat(clean.split("/"));
+  const out = [];
+  for (const p of parts) {
+    if (!p || p === ".") continue;
+    if (p === "..") out.pop();
+    else out.push(p);
+  }
+  return out.join("/");
+}
+
+async function extractImagesFromZip(file, isEpub) {
+  const buf = await file.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  const view = new DataView(buf);
+  const minOff = Math.max(0, bytes.length - 65557);
+  let eocdPos = -1;
+  for (let i = bytes.length - 22; i >= minOff; i--) {
+    if (view.getUint32(i, true) === 0x06054b50) { eocdPos = i; break; }
+  }
+  if (eocdPos === -1) throw new Error("無效嘅 ZIP / EPUB 檔案");
+
+  const cdCount = view.getUint16(eocdPos + 10, true);
+  let cdOffset = view.getUint32(eocdPos + 16, true);
+  const decoder = new TextDecoder("utf-8");
+  const allEntries = new Map();
+  const imageEntries = [];
+
+  for (let i = 0; i < cdCount; i++) {
+    if (view.getUint32(cdOffset, true) !== 0x02014b50) break;
+    const method = view.getUint16(cdOffset + 10, true);
+    const compSize = view.getUint32(cdOffset + 20, true);
+    const nameLen = view.getUint16(cdOffset + 28, true);
+    const extraLen = view.getUint16(cdOffset + 30, true);
+    const commentLen = view.getUint16(cdOffset + 32, true);
+    const localOffset = view.getUint32(cdOffset + 42, true);
+    const name = decoder.decode(bytes.subarray(cdOffset + 46, cdOffset + 46 + nameLen));
+    cdOffset += 46 + nameLen + extraLen + commentLen;
+    const base = name.split("/").pop();
+    if (name.endsWith("/") || name.includes("__MACOSX/") || base.startsWith("._")) continue;
+    const ent = { name: base, fullName: name, method, compSize, localOffset };
+    allEntries.set(name, ent);
+    if (/\.(png|jpe?g|webp|bmp)$/i.test(base)) imageEntries.push(ent);
+  }
+
+  async function readEntry(ent) {
+    if (!ent || view.getUint32(ent.localOffset, true) !== 0x04034b50) return null;
+    const lNameLen = view.getUint16(ent.localOffset + 26, true);
+    const lExtraLen = view.getUint16(ent.localOffset + 28, true);
+    const start = ent.localOffset + 30 + lNameLen + lExtraLen;
+    const slice = bytes.subarray(start, start + ent.compSize);
+    if (ent.method === 0) return slice;
+    if (ent.method === 8) {
+      if (typeof DecompressionStream === "undefined") throw new Error("瀏覽器唔支援原生 ZIP 解壓");
+      const ds = new DecompressionStream("deflate-raw");
+      return new Uint8Array(await new Response(new Blob([slice]).stream().pipeThrough(ds)).arrayBuffer());
+    }
+    return null;
+  }
+
+  imageEntries.sort((a, b) => naturalCompare(a.fullName, b.fullName));
+  let ordered = imageEntries;
+
+  if (isEpub && allEntries.has("META-INF/container.xml")) {
+    try {
+      const cXml = decoder.decode(await readEntry(allEntries.get("META-INF/container.xml")));
+      const opfM = cXml.match(/full-path\s*=\s*["']([^"']+)["']/i);
+      if (opfM && allEntries.has(opfM[1])) {
+        const opfPath = opfM[1];
+        const opfDir = opfPath.includes("/") ? opfPath.slice(0, opfPath.lastIndexOf("/")) : "";
+        const opfXml = decoder.decode(await readEntry(allEntries.get(opfPath)));
+        const manifest = new Map();
+        const itemRe = /<item\b[^>]*>/gi;
+        let m;
+        while ((m = itemRe.exec(opfXml)) !== null) {
+          const idM = m[0].match(/\bid\s*=\s*["']([^"']+)["']/i);
+          const hrefM = m[0].match(/\bhref\s*=\s*["']([^"']+)["']/i);
+          if (idM && hrefM) manifest.set(idM[1], resolveZipPath(opfDir, hrefM[1]));
+        }
+        const spinePaths = [];
+        const refRe = /<itemref\b[^>]*idref\s*=\s*["']([^"']+)["'][^>]*>/gi;
+        while ((m = refRe.exec(opfXml)) !== null) {
+          const target = manifest.get(m[1]);
+          if (target) spinePaths.push(target);
+        }
+        const picked = [], seen = new Set();
+        for (const sp of spinePaths) {
+          if (/\.(png|jpe?g|webp|bmp)$/i.test(sp) && allEntries.has(sp) && !seen.has(sp)) {
+            picked.push(allEntries.get(sp)); seen.add(sp); continue;
+          }
+          const pageEnt = allEntries.get(sp);
+          if (!pageEnt) continue;
+          const pageDir = sp.includes("/") ? sp.slice(0, sp.lastIndexOf("/")) : "";
+          const html = decoder.decode(await readEntry(pageEnt));
+          const imgRe = /(?:src|xlink:href|href)\s*=\s*["']([^"']+\.(?:png|jpe?g|webp|bmp)(?:\?[^"']*)?)["']/gi;
+          let im;
+          while ((im = imgRe.exec(html)) !== null) {
+            const p = resolveZipPath(pageDir, im[1]);
+            if (allEntries.has(p) && !seen.has(p)) { picked.push(allEntries.get(p)); seen.add(p); }
+          }
+        }
+        if (picked.length > 0) {
+          for (const ent of imageEntries) if (!seen.has(ent.fullName)) picked.push(ent);
+          ordered = picked;
+        }
+      }
+    } catch (_) {}
+  }
+
+  const out = [];
+  for (const ent of ordered) {
+    const raw = await readEntry(ent);
+    if (!raw) continue;
+    const ext = ent.name.split(".").pop().toLowerCase();
+    const mime = ext === "png" ? "image/png" : (ext === "webp" ? "image/webp" : "image/jpeg");
+    out.push({ name: ent.name, blob: new Blob([raw], { type: mime }) });
+  }
+  return out;
+}
+
+/* ---------- 掃描式 PDF 內嵌 JPEG 提取 ---------- */
+async function extractJpegsFromPdf(file) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const out = [], len = bytes.length;
+  const stem = file.name.replace(/\.pdf$/i, "");
+  let i = 0;
+  while (i < len - 10) {
+    if (bytes[i] === 0xFF && bytes[i + 1] === 0xD8 && bytes[i + 2] === 0xFF) {
+      const start = i;
+      let end = -1;
+      for (let j = i + 4; j < len - 1; j++) {
+        if (bytes[j] === 0xFF && bytes[j + 1] === 0xD9 && (j + 2 - start) > 4096) {
+          const maxP = Math.min(len, j + 22);
+          let tail = "";
+          for (let k = j + 2; k < maxP; k++) tail += String.fromCharCode(bytes[k]);
+          if (tail.includes("endstream") || j + 2 >= len - 4) { end = j + 2; break; }
+        }
+      }
+      if (end > start) {
+        const blob = new Blob([bytes.subarray(start, end)], { type: "image/jpeg" });
+        try {
+          const bmp = await createImageBitmap(blob);
+          const ok = bmp.width >= 100 && bmp.height >= 100;
+          bmp.close();
+          if (ok) {
+            out.push({ name: `${stem}_p${String(out.length + 1).padStart(3, "0")}.jpg`, blob });
+          }
+          i = end;
+          continue;
+        } catch (_) {}
+      }
+    }
+    i++;
+  }
+  return out;
+}
+
+/* ---------- Pure-JS ZIP 打包匯出（Store + CRC32） ---------- */
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+function crc32(bytes) {
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+function buildZipBlob(files) {
+  const enc = new TextEncoder();
+  const localParts = [], centralParts = [];
+  let offset = 0;
+  for (const f of files) {
+    const nb = enc.encode(f.name), crc = crc32(f.data), size = f.data.length;
+    const lh = new ArrayBuffer(30 + nb.length), lv = new DataView(lh);
+    lv.setUint32(0, 0x04034b50, true); lv.setUint16(4, 20, true); lv.setUint16(6, 0x0800, true);
+    lv.setUint32(14, crc, true); lv.setUint32(18, size, true); lv.setUint32(22, size, true);
+    lv.setUint16(26, nb.length, true);
+    new Uint8Array(lh, 30).set(nb);
+    localParts.push(new Uint8Array(lh), f.data);
+
+    const ch = new ArrayBuffer(46 + nb.length), cv = new DataView(ch);
+    cv.setUint32(0, 0x02014b50, true); cv.setUint16(4, 20, true); cv.setUint16(6, 20, true);
+    cv.setUint16(8, 0x0800, true); cv.setUint32(16, crc, true);
+    cv.setUint32(20, size, true); cv.setUint32(24, size, true);
+    cv.setUint16(28, nb.length, true); cv.setUint32(42, offset, true);
+    new Uint8Array(ch, 46).set(nb);
+    centralParts.push(new Uint8Array(ch));
+    offset += 30 + nb.length + size;
+  }
+  const cdSize = centralParts.reduce((a, b) => a + b.length, 0);
+  const eocd = new ArrayBuffer(22), ev = new DataView(eocd);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(8, files.length, true); ev.setUint16(10, files.length, true);
+  ev.setUint32(12, cdSize, true); ev.setUint32(16, offset, true);
+  return new Blob([...localParts, ...centralParts, new Uint8Array(eocd)], { type: "application/zip" });
+}
+
+/* ---------- 影像工具與 V6 後處理（保留原有演算法） ---------- */
+function makeCanvas(w, h) {
+  const c = document.createElement("canvas"); c.width = w; c.height = h; return c;
+}
+function grayOf(ctx, w, h) {
+  const d = ctx.getImageData(0, 0, w, h).data, g = new Float32Array(w * h);
+  for (let i = 0, p = 0; i < g.length; i++, p += 4)
+    g[i] = 0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2];
+  return g;
+}
+function satVal(r, g, b) {
+  const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+  return [mx === 0 ? 0 : (mx - mn) / mx * 255, mx];
+}
+function isColorPage(source, w, h) {
+  const sw = 320, sh = Math.max(1, Math.round(320 * h / w));
+  const c = makeCanvas(sw, sh), ctx = c.getContext("2d");
+  ctx.drawImage(source, 0, 0, sw, sh);
+  const d = ctx.getImageData(0, 0, sw, sh).data;
+  let vivid = 0, satSum = 0;
+  const n = sw * sh;
+  for (let p = 0; p < d.length; p += 4) {
+    const sv = satVal(d[p], d[p + 1], d[p + 2]);
+    satSum += sv[0];
+    if (sv[0] > 70 && sv[1] > 40 && sv[1] < 252) vivid++;
+  }
+  return vivid / n > 0.06 && satSum / n > 22;
+}
+function connectedComponents(mask, w, h) {
+  const labels = new Int32Array(w * h), stats = [null];
+  let next = 0;
+  const stack = [];
+  for (let start = 0; start < mask.length; start++) {
+    if (!mask[start] || labels[start]) continue;
+    next++;
+    let area = 0, minX = w, minY = h, maxX = 0, maxY = 0, sumX = 0, sumY = 0;
+    stack.length = 0; stack.push(start); labels[start] = next;
+    while (stack.length) {
+      const p = stack.pop(), x = p % w, y = (p / w) | 0;
+      area++; sumX += x; sumY += y;
+      if (x < minX) minX = x; if (x > maxX) maxX = x;
+      if (y < minY) minY = y; if (y > maxY) maxY = y;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        if (!dx && !dy) continue;
+        const nx = x + dx, ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+        const q = ny * w + nx;
+        if (mask[q] && !labels[q]) { labels[q] = next; stack.push(q); }
+      }
+    }
+    stats.push({ area, x: minX, y: minY, bw: maxX - minX + 1, bh: maxY - minY + 1, cx: sumX / area, cy: sumY / area });
+  }
+  return { labels, stats, count: next };
+}
+function boxMorph(mask, w, h, r, dilate) {
+  const tmp = new Uint8Array(w * h), out = new Uint8Array(w * h);
+  const preX = new Int32Array(w + 1), preY = new Int32Array(h + 1);
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    preX[0] = 0;
+    for (let x = 0; x < w; x++) preX[x + 1] = preX[x] + mask[row + x];
+    for (let x = 0; x < w; x++) {
+      const a = Math.max(0, x - r), b = Math.min(w - 1, x + r);
+      const s = preX[b + 1] - preX[a];
+      tmp[row + x] = dilate ? (s > 0 ? 1 : 0) : (s === b - a + 1 ? 1 : 0);
+    }
+  }
+  for (let x = 0; x < w; x++) {
+    preY[0] = 0;
+    for (let y = 0; y < h; y++) preY[y + 1] = preY[y] + tmp[y * w + x];
+    for (let y = 0; y < h; y++) {
+      const a2 = Math.max(0, y - r), b2 = Math.min(h - 1, y + r);
+      const s2 = preY[b2 + 1] - preY[a2];
+      out[y * w + x] = dilate ? (s2 > 0 ? 1 : 0) : (s2 === b2 - a2 + 1 ? 1 : 0);
+    }
+  }
+  return out;
+}
+function blur3(src, w, h) {
+  const tmp = new Float32Array(w * h), out = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      const xm = Math.max(0, x - 1), xp = Math.min(w - 1, x + 1);
+      tmp[row + x] = (src[row + xm] + 2 * src[row + x] + src[row + xp]) / 4;
+    }
+  }
+  for (let y = 0; y < h; y++) {
+    const ym = Math.max(0, y - 1), yp = Math.min(h - 1, y + 1);
+    for (let x = 0; x < w; x++) {
+      out[y * w + x] = (tmp[ym * w + x] + 2 * tmp[y * w + x] + tmp[yp * w + x]) / 4;
+    }
+  }
+  return out;
+}
+function fixMouthColor(ctx, w, h) {
+  const img = ctx.getImageData(0, 0, w, h), d = img.data, total = w * h;
+  let skin = new Uint8Array(total);
+  const bad = new Uint8Array(total);
+  for (let i = 0, p = 0; i < total; i++, p += 4) {
+    const r = d[p], g = d[p + 1], b = d[p + 2], sv = satVal(r, g, b);
+    if (r > 110 && r - g > 10 && g - b > 2 && r - b > 28 && sv[0] > 22 && sv[0] < 200) skin[i] = 1;
+    if ((b > r + 8 && b >= g && sv[0] > 35) || sv[1] < 85) bad[i] = 1;
+  }
+  skin = boxMorph(boxMorph(skin, w, h, 2, true), w, h, 2, false);
+  const skinCC = connectedComponents(skin, w, h);
+  const badCC = connectedComponents(bad, w, h);
+  const candidates = [];
+  for (let comp = 1; comp <= badCC.count; comp++) {
+    const st = badCC.stats[comp];
+    if (st.area < total * 0.00006 || st.area > total * 0.008) continue;
+    if (st.bw < 12 || st.bw > w * 0.24 || st.bh < 3 || st.bh > h * 0.055) continue;
+    if (st.bw / st.bh < 1.9 || st.area / (st.bw * st.bh) < 0.32) continue;
+    const pad = Math.max(3, Math.round(st.bh * 0.7));
+    const x0 = Math.max(0, st.x - pad), x1 = Math.min(w, st.x + st.bw + pad);
+    const y0 = Math.max(0, st.y - pad), y1 = Math.min(h, st.y + st.bh + pad);
+    const sw = x1 - x0, sh = y1 - y0, sub = new Uint8Array(sw * sh);
+    for (let yy = 0; yy < sh; yy++) for (let xx = 0; xx < sw; xx++)
+      sub[yy * sw + xx] = badCC.labels[(y0 + yy) * w + x0 + xx] === comp ? 1 : 0;
+    const dil = boxMorph(sub, sw, sh, pad, true);
+    let ringN = 0, ringSkin = 0;
+    const labelCount = {};
+    for (let yy = 0; yy < sh; yy++) for (let xx = 0; xx < sw; xx++) {
+      const idx = yy * sw + xx;
+      if (!dil[idx] || sub[idx]) continue;
+      ringN++;
+      const gi = (y0 + yy) * w + x0 + xx;
+      if (skin[gi]) {
+        ringSkin++;
+        const lab = skinCC.labels[gi];
+        labelCount[lab] = (labelCount[lab] || 0) + 1;
+      }
+    }
+    if (!ringN || ringSkin / ringN < 0.55) continue;
+    const skinMean = (ya, yb) => {
+      if (yb <= ya) return 0;
+      let s = 0, n = 0;
+      for (let y2 = ya; y2 < yb; y2++) for (let x2 = st.x; x2 < st.x + st.bw; x2++) { s += skin[y2 * w + x2]; n++; }
+      return n ? s / n : 0;
+    };
+    if (skinMean(Math.max(0, st.y - pad * 2), st.y) < 0.35) continue;
+    if (skinMean(st.y + st.bh, Math.min(h, st.y + st.bh + pad * 2)) < 0.35) continue;
+    let skinId = 0, best = 0;
+    for (const k in labelCount) if (labelCount[k] > best) { best = labelCount[k]; skinId = Number(k); }
+    if (!skinId) continue;
+    const ss = skinCC.stats[skinId];
+    if (ss.bw < st.bw * 1.6) continue;
+    const cxRel = (st.cx - ss.x) / ss.bw;
+    if (cxRel < 0.27 || cxRel > 0.73) continue;
+    if (ss.bh <= ss.bw * 2.2) {
+      const cyRel = (st.cy - ss.y) / ss.bh;
+      if (cyRel < 0.46 || cyRel > 0.96) continue;
+    }
+    candidates.push({ comp, x: st.x, y: st.y, bw: st.bw, bh: st.bh, cx: st.cx, cy: st.cy, area: st.area });
+  }
+  const keep = candidates.filter(c => !candidates.some(o =>
+    o !== c && Math.abs(o.cy - c.cy) < Math.max(c.bh, o.bh) && Math.abs(o.cx - c.cx) > (c.bw + o.bw) * 0.6
+  )).sort((a, b) => b.area - a.area).slice(0, 6);
+
+  const orig = new Uint8ClampedArray(d);
+  keep.forEach(c => {
+    const rx0 = Math.max(0, c.x - 2), ry0 = Math.max(0, c.y - 2);
+    const rx1 = Math.min(w, c.x + c.bw + 2), ry1 = Math.min(h, c.y + c.bh + 2);
+    const rw = rx1 - rx0, rh = ry1 - ry0;
+    let mask = new Uint8Array(rw * rh);
+    for (let yy = 0; yy < rh; yy++) for (let xx = 0; xx < rw; xx++)
+      mask[yy * rw + xx] = badCC.labels[(ry0 + yy) * w + rx0 + xx] === c.comp ? 1 : 0;
+    mask = boxMorph(mask, rw, rh, 1, true);
+    const m = blur3(Float32Array.from(mask), rw, rh);
+    for (let y2 = 0; y2 < rh; y2++) for (let x2 = 0; x2 < rw; x2++) {
+      const a = m[y2 * rw + x2] * 0.94;
+      if (a <= 0.01) continue;
+      const pp = ((ry0 + y2) * w + rx0 + x2) * 4;
+      const lum = 0.299 * orig[pp] + 0.587 * orig[pp + 1] + 0.114 * orig[pp + 2];
+      const tr = lum < 70 ? 90 + lum * 0.9 : lum * 1.45 + 40;
+      const tg = lum < 70 ? 25 + lum * 0.35 : lum * 0.6;
+      const tb = lum < 70 ? 40 + lum * 0.4 : lum * 0.7;
+      d[pp]     = clip255(d[pp] * (1 - a) + clip255(tr) * a);
+      d[pp + 1] = clip255(d[pp + 1] * (1 - a) + clip255(tg) * a);
+      d[pp + 2] = clip255(d[pp + 2] * (1 - a) + clip255(tb) * a);
+    }
+  });
+  ctx.putImageData(img, 0, 0);
+}
+function restoreDialogue(gray, ctx, w, h) {
+  const img = ctx.getImageData(0, 0, w, h), d = img.data, total = w * h;
+  const white = new Uint8Array(total);
+  for (let i = 0; i < total; i++) white[i] = gray[i] > 215 ? 1 : 0;
+  const cc = connectedComponents(white, w, h);
+  for (let comp = 1; comp <= cc.count; comp++) {
+    const st = cc.stats[comp];
+    if (st.area < total * 0.0004 || st.area > total * 0.035) continue;
+    if (st.bw < 30 || st.bh < 20 || st.bw > w * 0.28 || st.bh > h * 0.32) continue;
+    if (st.x <= 2 || st.y <= 2 || st.x + st.bw >= w - 2 || st.y + st.bh >= h - 2) continue;
+    if (st.bw / st.bh < 0.25 || st.bw / st.bh > 3.5 || st.area / (st.bw * st.bh) < 0.5) continue;
+    const bw = st.bw, bh = st.bh;
+    const compMask = new Uint8Array(bw * bh);
+    for (let yy = 0; yy < bh; yy++) for (let xx = 0; xx < bw; xx++)
+      compMask[yy * bw + xx] = cc.labels[(st.y + yy) * w + st.x + xx] === comp ? 1 : 0;
+    const flooded = new Uint8Array(bw * bh), stack = [];
+    [[0, 0], [bw - 1, 0], [0, bh - 1], [bw - 1, bh - 1]].forEach(s => {
+      const idx = s[1] * bw + s[0];
+      if (!compMask[idx] && !flooded[idx]) { flooded[idx] = 1; stack.push(idx); }
+    });
+    while (stack.length) {
+      const q = stack.pop(), qx = q % bw, qy = (q / bw) | 0;
+      const nb = [[qx + 1, qy], [qx - 1, qy], [qx, qy + 1], [qx, qy - 1]];
+      for (let ni = 0; ni < 4; ni++) {
+        const nx = nb[ni][0], ny = nb[ni][1];
+        if (nx < 0 || ny < 0 || nx >= bw || ny >= bh) continue;
+        const nq = ny * bw + nx;
+        if (!compMask[nq] && !flooded[nq]) { flooded[nq] = 1; stack.push(nq); }
+      }
+    }
+    const filled = new Uint8Array(bw * bh), darkHoles = new Uint8Array(bw * bh);
+    let filledArea = 0, darkArea = 0, graySum = 0, satSum = 0, valSum = 0;
+    for (let yy = 0; yy < bh; yy++) for (let xx = 0; xx < bw; xx++) {
+      const li = yy * bw + xx, gi = (st.y + yy) * w + st.x + xx;
+      if (!flooded[li]) {
+        filled[li] = 1; filledArea++;
+        const sv = satVal(d[gi * 4], d[gi * 4 + 1], d[gi * 4 + 2]);
+        satSum += sv[0]; valSum += sv[1];
+        if (!compMask[li] && gray[gi] < 150) { darkHoles[li] = 1; darkArea++; }
+      }
+      if (compMask[li]) graySum += gray[gi];
+    }
+    const holeCC = connectedComponents(darkHoles, bw, bh);
+    if (holeCC.count < 8) continue;
+    if (darkArea < filledArea * 0.005 || darkArea > filledArea * 0.12) continue;
+    const holeAreas = holeCC.stats.slice(1).map(s => s.area).sort((a, b) => a - b);
+    if (holeAreas[Math.floor(holeAreas.length / 2)] > filledArea * 0.01) continue;
+    if (graySum / st.area < 232 || satSum / filledArea > 65 || valSum / filledArea < 165) continue;
+    const m = blur3(Float32Array.from(filled), bw, bh);
+    for (let yy = 0; yy < bh; yy++) for (let xx = 0; xx < bw; xx++) {
+      const a = m[yy * bw + xx];
+      if (a <= 0.01) continue;
+      const gi2 = (st.y + yy) * w + st.x + xx, pp = gi2 * 4, mono = gray[gi2];
+      d[pp]     = clip255(d[pp] * (1 - a) + mono * a);
+      d[pp + 1] = clip255(d[pp + 1] * (1 - a) + mono * a);
+      d[pp + 2] = clip255(d[pp + 2] * (1 - a) + mono * a);
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
+/* ---------- 單頁推論（含 Tensor dispose 防記憶體洩漏） ---------- */
+function safeDispose(t) {
+  try { if (t && typeof t.dispose === "function") t.dispose(); } catch (_) {}
+}
+
+async function colorizePage(page, inferSize) {
+  const t0 = performance.now();
+  const bmp = await createImageBitmap(page.fileBlob);
+  const w = bmp.width, h = bmp.height;
+  page.w = w; page.h = h;
+  const origCanvas = makeCanvas(w, h), origCtx = origCanvas.getContext("2d");
+  origCtx.fillStyle = "#ffffff"; origCtx.fillRect(0, 0, w, h);
+  origCtx.drawImage(bmp, 0, 0);
+
+  if (el("optSkipColor").checked && isColorPage(origCanvas, w, h)) {
+    bmp.close();
+    const blob = await new Promise(res => origCanvas.toBlob(res, "image/jpeg", 0.92));
+    return { blob, rawBlob: null, isColorPage: true, inferSize, meta: "彩色頁，原色保留", seconds: (performance.now() - t0) / 1000 };
+  }
+
+  const S = inferSize;
+  const sq = makeCanvas(S, S), sqCtx = sq.getContext("2d");
+  sqCtx.fillStyle = "#ffffff"; sqCtx.fillRect(0, 0, S, S);
+  sqCtx.drawImage(bmp, 0, 0, S, S);
+  const graySq = grayOf(sqCtx, S, S);
+  const L = new Float32Array(S * S);
+  for (let i = 0; i < L.length; i++) L[i] = graySq[i] / 127.5 - 1;
+
+  const samCanvas = makeCanvas(1024, 1024), samCtx = samCanvas.getContext("2d");
+  samCtx.drawImage(sq, 0, 0, 1024, 1024);
+  const gray1024 = grayOf(samCtx, 1024, 1024);
+  const samData = new Float32Array(3 * 1024 * 1024);
+  const plane1024 = 1024 * 1024;
+  for (let j = 0; j < plane1024; j++) {
+    const v = gray1024[j] / 255;
+    samData[j] = v;
+    samData[plane1024 + j] = v;
+    samData[plane1024 * 2 + j] = v;
+  }
+
+  let samIn = null, samOut = null, lTensor = null, wdTensor = null, genOut = null;
+  try {
+    samIn = new ort.Tensor("float32", samData, [1, 3, 1024, 1024]);
+    samOut = await state.samSession.run({ rgb_input: samIn });
+    safeDispose(samIn); samIn = null;
+
+    lTensor = new ort.Tensor("float32", L, [1, 1, S, S]);
+    wdTensor = new ort.Tensor("float32", new Float32Array(1024), [1, 1024]);
+    genOut = await state.genSession.run({
+      L_bw: lTensor,
+      sam_level0: samOut.sam_level0,
+      sam_level1: samOut.sam_level1,
+      wd14_embedding: wdTensor
+    });
+
+    const out = genOut.rgb_pred.data, plane = S * S;
+    const outCanvas = makeCanvas(S, S), outCtx = outCanvas.getContext("2d");
+    const img = outCtx.createImageData(S, S);
+    for (let k = 0; k < plane; k++) {
+      img.data[k * 4]     = clip255((out[k] + 1) * 127.5);
+      img.data[k * 4 + 1] = clip255((out[plane + k] + 1) * 127.5);
+      img.data[k * 4 + 2] = clip255((out[plane * 2 + k] + 1) * 127.5);
+      img.data[k * 4 + 3] = 255;
+    }
+    outCtx.putImageData(img, 0, 0);
+
+    const result = makeCanvas(w, h), rCtx = result.getContext("2d");
+    rCtx.imageSmoothingEnabled = true; rCtx.imageSmoothingQuality = "high";
+    rCtx.drawImage(outCanvas, 0, 0, w, h);
+
+    if (el("optFixMouth").checked) fixMouthColor(rCtx, w, h);
+    // 保留未調色嘅純 V6 輸出，之後拉滑桿／轉預設可以即時預覽，唔使重跑 AI 模型
+    const rawBlob = await new Promise(res => result.toBlob(res, "image/jpeg", 0.94));
+
+    enhanceColorCanvas(rCtx, w, h);
+    if (state.refStats && state.refStrength > 0.001) applyRefMoodTransfer(rCtx, w, h);
+    if (el("optDialogue").checked) restoreDialogue(grayOf(origCtx, w, h), rCtx, w, h);
+
+    const blob = await new Promise(res => result.toBlob(res, "image/jpeg", 0.92));
+    const refTag = (state.refStats && state.refStrength > 0.001) ? ` + 參考色調 ${Math.round(state.refStrength * 100)}%` : "";
+    return {
+      blob,
+      rawBlob,
+      isColorPage: false,
+      inferSize: S,
+      meta: `${S}px · ${getGradeSummary()}${refTag}`,
+      seconds: (performance.now() - t0) / 1000
+    };
+  } finally {
+    safeDispose(samIn);
+    if (samOut) { safeDispose(samOut.sam_level0); safeDispose(samOut.sam_level1); }
+    safeDispose(lTensor);
+    safeDispose(wdTensor);
+    if (genOut) safeDispose(genOut.rgb_pred);
+    bmp.close();
+  }
+}
+
+/* ---------- 批量匯入 ---------- */
+function addPage(origName, blob) {
+  const outName = origName.replace(/\.[^.]+$/, "") + "-color.jpg";
+  const origUrl = URL.createObjectURL(blob);
+  state.pages.push({
+    id: state.nextId++,
+    name: origName,
+    outName,
+    fileBlob: blob,
+    origUrl,
+    outUrl: origUrl,
+    outBlob: null,
+    rawBlob: null,
+    isColorPage: false,
+    inferSize: 0,
+    status: "pending",
+    meta: "待處理",
+    seconds: 0
+  });
+}
+
+async function ingestFiles(fileList) {
+  el("pdfHint").classList.add("hidden");
+  const files = Array.from(fileList || []).sort((a, b) => naturalCompare(a.name, b.name));
+  if (!files.length) return;
+  let added = 0;
+
+  for (const f of files) {
+    const lower = f.name.toLowerCase();
+    try {
+      const isEpub = lower.endsWith(".epub") || f.type === "application/epub+zip";
+      if (isEpub || lower.endsWith(".zip") || lower.endsWith(".cbz") || f.type === "application/zip") {
+        log(`正在解壓 ${isEpub ? "EPUB" : "ZIP"}：${f.name}…`);
+        const imgs = await extractImagesFromZip(f, isEpub);
+        imgs.forEach(im => { addPage(im.name, im.blob); added++; });
+        log(`從 ${f.name} 提取咗 ${imgs.length} 張圖片。`);
+      } else if (lower.endsWith(".pdf") || f.type === "application/pdf") {
+        log(`正在解析 PDF：${f.name}…`);
+        const pdfImgs = await extractJpegsFromPdf(f);
+        if (pdfImgs.length) {
+          pdfImgs.forEach(im => { addPage(im.name, im.blob); added++; });
+          log(`從 ${f.name} 提取咗 ${pdfImgs.length} 頁掃描圖。`);
+        } else {
+          el("pdfHint").textContent = `未能在「${f.name}」內直接提取掃描 JPEG（可能係 Flate/向量 PDF）。建議轉成圖片或 ZIP/EPUB 再上載。`;
+          el("pdfHint").classList.remove("hidden");
+          log(`PDF 未提取到 JPEG：${f.name}`);
+        }
+      } else if (f.type.startsWith("image/") || /\.(png|jpe?g|webp|bmp)$/i.test(lower)) {
+        addPage(f.name, f);
+        added++;
+      }
+    } catch (e) {
+      log(`讀取失敗：${f.name} — ${e.message}`);
+    }
+  }
+
+  if (added > 0) {
+    if (!state.selectedId) state.selectedId = state.pages[0].id;
+    renderQueue();
+    renderPreview();
+    updateButtons();
+  }
+}
+
+el("batchFiles").addEventListener("change", async function () {
+  await ingestFiles(this.files);
+  this.value = "";
+});
+const dz = el("dropZone");
+dz.addEventListener("dragover", e => { e.preventDefault(); dz.classList.add("drag"); });
+dz.addEventListener("dragleave", () => dz.classList.remove("drag"));
+dz.addEventListener("drop", async (e) => {
+  e.preventDefault(); dz.classList.remove("drag");
+  await ingestFiles(e.dataTransfer.files);
+});
+
+/* ---------- 批量執行與停止 ---------- */
+async function runSingle(page) {
+  const inferSize = Number(el("inferSize").value);
+  page.status = "run";
+  page.meta = `上色中 (${inferSize}px)…`;
+  renderQueue();
+  if (state.selectedId === page.id) renderPreview();
+  await new Promise(r => setTimeout(r, 16));
+  try {
+    const res = await colorizePage(page, inferSize);
+    if (page.outUrl && page.outUrl !== page.origUrl) URL.revokeObjectURL(page.outUrl);
+    page.outBlob = res.blob;
+    page.rawBlob = res.rawBlob;
+    page.isColorPage = res.isColorPage;
+    page.inferSize = res.inferSize;
+    page.outUrl = URL.createObjectURL(res.blob);
+    page.status = "done";
+    page.seconds = res.seconds;
+    page.meta = `${res.meta} · ${res.seconds.toFixed(1)} 秒`;
+    log(`完成：${page.outName}（${res.meta}，${res.seconds.toFixed(1)} 秒）`);
+  } catch (e) {
+    page.status = "err";
+    page.meta = e.message;
+    log(`失敗：${page.name} — ${e.message}`);
+  }
+  renderQueue();
+  if (state.selectedId === page.id) renderPreview();
+}
+
+el("runAllBtn").addEventListener("click", async () => {
+  if (state.busy) return;
+  if (!state.samSession || !state.genSession) { log("請先載入 V6 模型。"); return; }
+  const targets = state.pages.filter(p => p.status !== "done");
+  const list = targets.length ? targets : state.pages;
+  if (!list.length) return;
+
+  state.busy = true;
+  state.stopRequested = false;
+  updateButtons();
+  el("progressWrap").classList.remove("hidden");
+
+  for (let i = 0; i < list.length; i++) {
+    if (state.stopRequested) { log("已應要求停止批量上色。"); break; }
+    el("progressText").textContent = `處理中 (${i + 1}/${list.length})：${list[i].name}`;
+    el("progressFill").style.width = `${Math.round((i / list.length) * 100)}%`;
+    el("progressPct").textContent = `${Math.round((i / list.length) * 100)}%`;
+    await runSingle(list[i]);
+  }
+
+  el("progressFill").style.width = "100%";
+  el("progressPct").textContent = state.stopRequested ? "已停止" : "100%";
+  el("progressText").textContent = state.stopRequested ? "已停止" : "全部處理完成";
+  state.busy = false;
+  state.stopRequested = false;
+  updateButtons();
+});
+
+el("stopBtn").addEventListener("click", () => {
+  state.stopRequested = true;
+  el("progressText").textContent = "等待當前頁面完成後停止…";
+});
+
+/* ---------- 打包下載 ZIP ---------- */
+el("downloadZipBtn").addEventListener("click", async () => {
+  const done = state.pages.filter(p => p.status === "done" && p.outBlob);
+  if (!done.length) return;
+  log(`正在打包 ${done.length} 頁成 ZIP…`);
+  const files = [];
+  for (let i = 0; i < done.length; i++) {
+    const p = done[i];
+    const data = new Uint8Array(await p.outBlob.arrayBuffer());
+    files.push({ name: `${String(i + 1).padStart(3, "0")}_${p.outName}`, data });
+  }
+  const zipBlob = buildZipBlob(files);
+  const url = URL.createObjectURL(zipBlob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `light-v6-colorized-${Date.now()}.zip`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+  log(`已打包下載：${done.length} 頁 (.zip)`);
+});
+
+/* ---------- UI 更新 ---------- */
+function updateButtons() {
+  const hasModel = !!(state.samSession && state.genSession);
+  const doneCount = state.pages.filter(p => p.status === "done").length;
+  const gradableCount = state.pages.filter(p => p.status === "done" && p.rawBlob && !p.isColorPage).length;
+  el("runAllBtn").disabled = !hasModel || !state.pages.length || state.busy;
+  el("stopBtn").classList.toggle("hidden", !state.busy);
+  el("downloadZipBtn").disabled = !doneCount;
+  el("applyGradeAllBtn").disabled = !gradableCount || state.busy;
+  el("clearQueueBtn").disabled = !state.pages.length || state.busy;
+  el("rerunOneBtn").disabled = !hasModel || !state.selectedId || state.busy;
+  el("queueSummary").textContent = `${doneCount}/${state.pages.length} 完成`;
+  el("queueSection").classList.toggle("hidden", state.pages.length === 0);
+  el("previewSection").classList.toggle("hidden", !state.selectedId);
+}
+
+function renderPreview() {
+  const p = state.pages.find(x => x.id === state.selectedId);
+  if (!p) { el("previewSection").classList.add("hidden"); return; }
+  el("previewSection").classList.remove("hidden");
+  el("previewTitle").textContent = p.name;
+  el("previewMeta").textContent = p.meta;
+  el("imgBefore").src = p.origUrl;
+  el("imgAfter").src = p.outUrl;
+  const dl = el("downloadOneBtn");
+  if (p.status === "done" && p.outUrl) {
+    dl.href = p.outUrl;
+    dl.download = p.outName;
+    dl.style.opacity = "1";
+    dl.style.pointerEvents = "auto";
+  } else {
+    dl.removeAttribute("href");
+    dl.style.opacity = "0.4";
+    dl.style.pointerEvents = "none";
+  }
+}
+
+function renderQueue() {
+  const grid = el("queueGrid");
+  grid.innerHTML = "";
+  state.pages.forEach(p => {
+    const card = document.createElement("div");
+    card.className = "qcard" + (p.id === state.selectedId ? " active" : "");
+    const stCls = p.status === "done" ? "done" : (p.status === "run" ? "run" : (p.status === "err" ? "err" : ""));
+    const stTxt = p.status === "done" ? "完成" : (p.status === "run" ? "上色中" : (p.status === "err" ? "失敗" : "待處理"));
+    const dlLink = p.status === "done" ? `<a href="${p.outUrl}" download="${p.outName}" onclick="event.stopPropagation()">下載</a>` : `<span>${p.status === "done" ? "" : "—"}</span>`;
+    card.innerHTML = `
+      <div class="qthumb-wrap">
+        <img src="${p.outUrl}" alt="${p.name}" />
+        <span class="qstatus ${stCls}">${stTxt}</span>
+        <button type="button" class="qdel" title="移除">×</button>
+      </div>
+      <div class="qfoot">
+        <div class="qname" title="${p.name}">${p.name}</div>
+        <div class="qmeta"><span>${p.status === "done" ? p.seconds.toFixed(1) + "s" : stTxt}</span>${dlLink}</div>
+      </div>
+    `;
+    card.addEventListener("click", () => {
+      state.selectedId = p.id;
+      renderQueue();
+      renderPreview();
+      el("previewSection").scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+    card.querySelector(".qdel").addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (state.busy && p.status === "run") return;
+      URL.revokeObjectURL(p.origUrl);
+      if (p.outUrl && p.outUrl !== p.origUrl) URL.revokeObjectURL(p.outUrl);
+      state.pages = state.pages.filter(x => x.id !== p.id);
+      if (state.selectedId === p.id) state.selectedId = state.pages[0] ? state.pages[0].id : null;
+      renderQueue();
+      renderPreview();
+      updateButtons();
+    });
+    grid.appendChild(card);
+  });
+  updateButtons();
+}
+
+el("compareSlider").addEventListener("input", (e) => {
+  const v = Number(e.target.value);
+  el("afterWrap").style.clipPath = `inset(0 0 0 ${v}%)`;
+  el("compareLine").style.left = `${v}%`;
+});
+el("rerunOneBtn").addEventListener("click", async () => {
+  const p = state.pages.find(x => x.id === state.selectedId);
+  if (!p || state.busy || !state.samSession) return;
+  state.busy = true; updateButtons();
+  await runSingle(p);
+  state.busy = false; updateButtons();
+});
+el("clearQueueBtn").addEventListener("click", () => {
+  if (state.busy) return;
+  state.pages.forEach(p => {
+    URL.revokeObjectURL(p.origUrl);
+    if (p.outUrl && p.outUrl !== p.origUrl) URL.revokeObjectURL(p.outUrl);
+  });
+  state.pages = [];
+  state.selectedId = null;
+  renderQueue();
+  renderPreview();
+  updateButtons();
+  log("已清空佇列並釋放圖片記憶體。");
+});
+
+/* ---------- 啟動檢查環境與快取 ---------- */
+if (checkOrtReady()) {
+  checkCacheUI();
+}
+</script>
+</body>
+</html>
