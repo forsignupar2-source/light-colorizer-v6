@@ -456,6 +456,53 @@ function clip255(v) { return v < 0 ? 0 : (v > 255 ? 255 : v); }
 function naturalCompare(a, b) {
   return a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
 }
+/* 兼容 iOS Safari / Chrome（WebKit 對 WebP 呼叫 createImageBitmap 會報錯，改用 Image fallback） */
+function loadImgUrl(url) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("圖片解碼失敗（可能係格式唔支援或檔案損壞）"));
+    img.src = url;
+  });
+}
+async function decodeImage(blob, fallbackUrl) {
+  if (typeof createImageBitmap === "function") {
+    try {
+      const bmp = await createImageBitmap(blob);
+      return { source: bmp, width: bmp.width, height: bmp.height, close: () => { try { bmp.close(); } catch (_) {} } };
+    } catch (_) {}
+  }
+  let tempUrl = null;
+  try {
+    let url = fallbackUrl;
+    if (!url) {
+      tempUrl = URL.createObjectURL(blob);
+      url = tempUrl;
+    }
+    const img = await loadImgUrl(url);
+    return {
+      source: img,
+      width: img.naturalWidth || img.width,
+      height: img.naturalHeight || img.height,
+      close: () => { if (tempUrl) URL.revokeObjectURL(tempUrl); }
+    };
+  } catch (e) {
+    if (tempUrl) URL.revokeObjectURL(tempUrl);
+    const dataUrl = await new Promise((resolve, reject) => {
+      const fr = new FileReader();
+      fr.onload = () => resolve(fr.result);
+      fr.onerror = () => reject(e);
+      fr.readAsDataURL(blob);
+    });
+    const img = await loadImgUrl(dataUrl);
+    return {
+      source: img,
+      width: img.naturalWidth || img.width,
+      height: img.naturalHeight || img.height,
+      close: () => {}
+    };
+  }
+}
 function log(msg) {
   const box = el("log");
   const t = new Date().toLocaleTimeString("zh-HK", { hour12: false });
@@ -708,15 +755,15 @@ el("refFile").addEventListener("change", async (e) => {
   e.target.value = "";
   if (!f) return;
   try {
-    const bmp = await createImageBitmap(f);
+    const bmp = await decodeImage(f);
     const thumb = el("refThumb"), tctx = thumb.getContext("2d");
     tctx.clearRect(0, 0, thumb.width, thumb.height);
     const s = Math.max(thumb.width / bmp.width, thumb.height / bmp.height);
-    tctx.drawImage(bmp, (thumb.width - bmp.width * s) / 2, (thumb.height - bmp.height * s) / 2, bmp.width * s, bmp.height * s);
+    tctx.drawImage(bmp.source, (thumb.width - bmp.width * s) / 2, (thumb.height - bmp.height * s) / 2, bmp.width * s, bmp.height * s);
 
     const w = 96, h = 96;
     const tmp = makeCanvas(w, h), ctx = tmp.getContext("2d");
-    ctx.drawImage(bmp, 0, 0, w, h);
+    ctx.drawImage(bmp.source, 0, 0, w, h);
     bmp.close();
     const d = ctx.getImageData(0, 0, w, h).data;
     let sr = 0, sg = 0, sb = 0, n = w * h;
@@ -902,11 +949,11 @@ function scheduleLiveRegrade() {
 
 async function applyPostGradeToPage(page) {
   if (!page.rawBlob || page.isColorPage) return;
-  const rawBmp = await createImageBitmap(page.rawBlob);
-  const origBmp = await createImageBitmap(page.fileBlob);
+  const rawBmp = await decodeImage(page.rawBlob);
+  const origBmp = await decodeImage(page.fileBlob, page.origUrl);
   const w = rawBmp.width, h = rawBmp.height;
   const result = makeCanvas(w, h), rCtx = result.getContext("2d");
-  rCtx.drawImage(rawBmp, 0, 0);
+  rCtx.drawImage(rawBmp.source, 0, 0);
   rawBmp.close();
 
   enhanceColorCanvas(rCtx, w, h);
@@ -914,7 +961,7 @@ async function applyPostGradeToPage(page) {
   if (el("optDialogue").checked) {
     const origC = makeCanvas(w, h), oCtx = origC.getContext("2d");
     oCtx.fillStyle = "#ffffff"; oCtx.fillRect(0, 0, w, h);
-    oCtx.drawImage(origBmp, 0, 0, w, h);
+    oCtx.drawImage(origBmp.source, 0, 0, w, h);
     restoreDialogue(grayOf(oCtx, w, h), rCtx, w, h);
   }
   origBmp.close();
@@ -1117,7 +1164,7 @@ async function extractJpegsFromPdf(file) {
       if (end > start) {
         const blob = new Blob([bytes.subarray(start, end)], { type: "image/jpeg" });
         try {
-          const bmp = await createImageBitmap(blob);
+          const bmp = await decodeImage(blob);
           const ok = bmp.width >= 100 && bmp.height >= 100;
           bmp.close();
           if (ok) {
@@ -1430,12 +1477,12 @@ function safeDispose(t) {
 
 async function colorizePage(page, inferSize) {
   const t0 = performance.now();
-  const bmp = await createImageBitmap(page.fileBlob);
+  const bmp = await decodeImage(page.fileBlob, page.origUrl);
   const w = bmp.width, h = bmp.height;
   page.w = w; page.h = h;
   const origCanvas = makeCanvas(w, h), origCtx = origCanvas.getContext("2d");
   origCtx.fillStyle = "#ffffff"; origCtx.fillRect(0, 0, w, h);
-  origCtx.drawImage(bmp, 0, 0);
+  origCtx.drawImage(bmp.source, 0, 0);
 
   if (el("optSkipColor").checked && isColorPage(origCanvas, w, h)) {
     bmp.close();
@@ -1446,7 +1493,7 @@ async function colorizePage(page, inferSize) {
   const S = inferSize;
   const sq = makeCanvas(S, S), sqCtx = sq.getContext("2d");
   sqCtx.fillStyle = "#ffffff"; sqCtx.fillRect(0, 0, S, S);
-  sqCtx.drawImage(bmp, 0, 0, S, S);
+  sqCtx.drawImage(bmp.source, 0, 0, S, S);
   const graySq = grayOf(sqCtx, S, S);
   const L = new Float32Array(S * S);
   for (let i = 0; i < L.length; i++) L[i] = graySq[i] / 127.5 - 1;
