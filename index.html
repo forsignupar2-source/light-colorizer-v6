@@ -276,9 +276,12 @@
         </label>
         <button id="loadFileBtn" type="button" class="ghost" disabled>用本機檔載入</button>
       </div>
+      <div class="check-row" style="margin-top:8px;">
+        <label><input id="optLowRam" type="checkbox" /> 省記憶體分段模式（iPhone 防閃退，每次只載入一個模型）</label>
+      </div>
       <p class="dim" id="modelState">未載入。第一次下載後會自動快取喺瀏覽器 IndexedDB，下次開唔使再下載 300MB。</p>
       <div class="warn-box hidden" id="mobileWarn">
-        偵測到手機／窄螢幕：建議用 <strong>512px</strong> 解像度並分批處理（每次 5–10 頁），減少瀏覽器爆記憶體機會。
+        偵測到手機／窄螢幕：已自動開啟<strong>省記憶體分段模式</strong>及 <strong>512px</strong>。推論時會自動將後處理畫布限制喺 1024px 內，並逐個載入／釋放模型，大幅減低 iOS 閃退機會。
       </div>
     </section>
 
@@ -432,6 +435,7 @@ const IDB_STORE = "models";
 const state = {
   samSession: null,
   genSession: null,
+  lazyMode: false,
   activeProvider: "",
   pages: [],       // { id, name, fileBlob, origUrl, outUrl, outBlob, status, meta, seconds, w, h }
   selectedId: null,
@@ -516,9 +520,11 @@ function setModelPill(text, cls) {
 }
 
 /* ---------- 裝置提示 ---------- */
-if (/iPhone|iPad|iPod|Android/i.test(navigator.userAgent) || window.innerWidth < 640) {
+const IS_MOBILE = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) || window.innerWidth < 640;
+if (IS_MOBILE) {
   el("mobileWarn").classList.remove("hidden");
   el("inferSize").value = "512";
+  el("optLowRam").checked = true;
 }
 
 /* ---------- IndexedDB 模型快取（免重複下載 300MB） ---------- */
@@ -537,42 +543,63 @@ function openIDB() {
 }
 async function idbGet(key) {
   const db = await openIDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(IDB_STORE, "readonly");
-    const req = tx.objectStore(IDB_STORE).get(key);
-    req.onsuccess = () => resolve(req.result || null);
-    req.onerror = () => reject(req.error);
-  });
+  try {
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, "readonly");
+      const req = tx.objectStore(IDB_STORE).get(key);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+    });
+  } finally { db.close(); }
 }
 async function idbSet(key, val) {
   const db = await openIDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(IDB_STORE, "readwrite");
-    const req = tx.objectStore(IDB_STORE).put(val, key);
-    req.onsuccess = () => resolve();
-    req.onerror = () => reject(req.error);
-  });
+  try {
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, "readwrite");
+      tx.objectStore(IDB_STORE).put(val, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error("IndexedDB 寫入失敗"));
+      tx.onabort = () => reject(tx.error || new Error("IndexedDB 寫入中止（空間不足？）"));
+    });
+  } finally { db.close(); }
 }
 async function idbClear() {
   const db = await openIDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(IDB_STORE, "readwrite");
-    const req = tx.objectStore(IDB_STORE).clear();
-    req.onsuccess = () => resolve();
-    req.onerror = () => reject(req.error);
-  });
+  try {
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, "readwrite");
+      const req = tx.objectStore(IDB_STORE).clear();
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    });
+  } finally { db.close(); }
+}
+async function idbHasBoth() {
+  const db = await openIDB();
+  try {
+    const keys = await new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, "readonly");
+      const req = tx.objectStore(IDB_STORE).getAllKeys();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => reject(req.error);
+    });
+    return keys.includes("sam") && keys.includes("gen");
+  } finally { db.close(); }
 }
 async function checkCacheUI() {
   try {
-    const s = await idbGet("sam");
-    const g = await idbGet("gen");
-    const has = !!(s && g);
+    // 重要：用 getAllKeys() 零記憶體檢查快取，避免讀 300MB 入 iPhone RAM
+    const has = await idbHasBoth();
     el("loadCacheBtn").classList.toggle("hidden", !has);
     el("clearCacheBtn").classList.toggle("hidden", !has);
-    if (has && !state.samSession) {
+    if (has && !state.samSession && !state.lazyMode) {
       el("modelState").textContent = "偵測到瀏覽器已快取 V6 模型，可按「從快取載入」免重新下載。";
     }
-  } catch (_) {}
+    return has;
+  } catch (_) {
+    return false;
+  }
 }
 
 /* ---------- 模型下載與 Session 建立 ---------- */
@@ -621,23 +648,102 @@ function configureOrt() {
   ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 1) : 1;
 }
 
+async function safeReleaseSession(s) {
+  try { if (s && typeof s.release === "function") await s.release(); } catch (_) {}
+}
+
 async function createOneSession(bytes, label, providers) {
   el("modelState").textContent = `建立 ${label} session（${providers.join(" → ")}）…`;
-  return await ort.InferenceSession.create(bytes, { executionProviders: providers });
+  const opts = { executionProviders: providers };
+  if (el("optLowRam").checked) {
+    opts.enableCpuMemArena = false;
+    opts.enableMemPattern = false;
+    opts.graphOptimizationLevel = "basic";
+  }
+  return await ort.InferenceSession.create(bytes, opts);
+}
+
+async function loadLazySession(key, label) {
+  configureOrt();
+  const wantWebGpu = el("providerSelect").value === "webgpu" && !!navigator.gpu;
+  let providers = wantWebGpu ? ["webgpu", "wasm"] : ["wasm"];
+  let bytes = await idbGet(key);
+  if (!bytes || bytes.byteLength < 1024) throw new Error(`找不到 ${label} 快取，請重新下載`);
+  try {
+    const s = await createOneSession(bytes, label, providers);
+    bytes = null;
+    return s;
+  } catch (err) {
+    if (wantWebGpu) {
+      log(`${label} WebGPU 啟動失敗（${err.message}），改用 WASM…`);
+      providers = ["wasm"];
+      const s = await createOneSession(bytes, label, providers);
+      bytes = null;
+      return s;
+    }
+    bytes = null;
+    throw err;
+  }
 }
 
 async function buildSessionPair(loadSamFn, loadGenFn, saveToCache) {
   if (!checkOrtReady()) throw new Error("onnxruntime-web 未載入");
   configureOrt();
+  await safeReleaseSession(state.samSession); state.samSession = null;
+  await safeReleaseSession(state.genSession); state.genSession = null;
+  state.lazyMode = false;
 
+  const lowRam = el("optLowRam").checked;
   const wantWebGpu = el("providerSelect").value === "webgpu" && !!navigator.gpu;
   let providers = wantWebGpu ? ["webgpu", "wasm"] : ["wasm"];
 
   setModelPill("載入中…");
   let samBytes = await loadSamFn();
   if (!samBytes || samBytes.byteLength < 1024) throw new Error("SAM 模型檔大小異常（可能下載唔完整）");
+  let samCached = false;
   if (saveToCache) {
-    try { await idbSet("sam", samBytes); } catch (ce) { log("SAM 快取略過：" + (ce.message || ce)); }
+    try {
+      await idbSet("sam", samBytes);
+      samCached = true;
+      log("SAM 已快取到 IndexedDB。");
+    } catch (ce) {
+      log("⚠️ SAM 快取失敗：" + (ce.message || ce));
+    }
+  } else {
+    samCached = true;
+  }
+
+  if (lowRam && samCached) {
+    // 省記憶體模式：下載完先存快取並即時釋放，唔同 Generator 撞 RAM
+    samBytes = null;
+    let genBytes = await loadGenFn();
+    if (!genBytes || genBytes.byteLength < 1024) throw new Error("Generator 模型檔大小異常（可能下載唔完整）");
+    let genCached = false;
+    if (saveToCache) {
+      try {
+        await idbSet("gen", genBytes);
+        genCached = true;
+        log("Generator 已快取到 IndexedDB。");
+      } catch (ce) {
+        log("⚠️ Generator 快取失敗：" + (ce.message || ce));
+      }
+    } else {
+      genCached = true;
+    }
+    genBytes = null;
+
+    if (genCached && await idbHasBoth()) {
+      state.lazyMode = true;
+      state.activeProvider = wantWebGpu ? "WebGPU/WASM 分段" : "WASM 分段";
+      await checkCacheUI();
+      setModelPill(`就緒 (${state.activeProvider})`, "ok");
+      el("modelState").textContent = "省記憶體分段模式已就緒：上色時會逐個載入並釋放 SAM / Generator，減低 iPhone 閃退機會。";
+      log("省記憶體分段模式已就緒（零常駐模型）。");
+      updateButtons();
+      return;
+    }
+    log("⚠️ 瀏覽器無法寫入 300MB 快取，無法啟用分段模式，改試一般常駐模式…");
+    samBytes = await loadSamFn();
   }
 
   try {
@@ -658,7 +764,7 @@ async function buildSessionPair(loadSamFn, loadGenFn, saveToCache) {
   let genBytes = await loadGenFn();
   if (!genBytes || genBytes.byteLength < 1024) throw new Error("Generator 模型檔大小異常（可能下載唔完整）");
   if (saveToCache) {
-    try { await idbSet("gen", genBytes); log("模型已快取到 IndexedDB。"); } catch (ce) { log("Generator 快取略過：" + (ce.message || ce)); }
+    try { await idbSet("gen", genBytes); log("模型已快取到 IndexedDB。"); } catch (ce) { log("⚠️ Generator 快取略過：" + (ce.message || ce)); }
   }
 
   try {
@@ -686,6 +792,9 @@ el("loadUrlBtn").addEventListener("click", async function () {
   if (!checkOrtReady()) return;
   this.disabled = true;
   try {
+    if (navigator.storage && navigator.storage.persist) {
+      navigator.storage.persist().catch(() => {});
+    }
     await buildSessionPair(
       () => fetchWithProgress(SAM_URL, "v6_sam_encoder.onnx"),
       () => fetchWithProgress(GEN_URL, "v6_generator.onnx"),
@@ -704,6 +813,20 @@ el("loadCacheBtn").addEventListener("click", async function () {
   if (!checkOrtReady()) return;
   this.disabled = true;
   try {
+    const has = await idbHasBoth();
+    if (!has) throw new Error("快取不完整，請重新下載");
+    if (el("optLowRam").checked) {
+      configureOrt();
+      await safeReleaseSession(state.samSession); state.samSession = null;
+      await safeReleaseSession(state.genSession); state.genSession = null;
+      state.lazyMode = true;
+      state.activeProvider = (el("providerSelect").value === "webgpu" && !!navigator.gpu) ? "WebGPU/WASM 分段" : "WASM 分段";
+      setModelPill(`就緒 (${state.activeProvider})`, "ok");
+      el("modelState").textContent = "已即時啟用省記憶體分段模式（免預先載入 300MB），直接上載圖片即可。";
+      log("已從快取啟用省記憶體分段模式（0MB 預載）。");
+      updateButtons();
+      return;
+    }
     el("modelState").textContent = "從 IndexedDB 讀取快取模型…";
     await buildSessionPair(
       async () => { const b = await idbGet("sam"); if (!b) throw new Error("找不到 SAM 快取"); return b; },
@@ -720,8 +843,13 @@ el("loadCacheBtn").addEventListener("click", async function () {
 });
 
 el("clearCacheBtn").addEventListener("click", async () => {
+  await safeReleaseSession(state.samSession); state.samSession = null;
+  await safeReleaseSession(state.genSession); state.genSession = null;
+  state.lazyMode = false;
   try { await idbClear(); } catch (_) {}
   await checkCacheUI();
+  setModelPill("模型未載入");
+  updateButtons();
   log("已清除瀏覽器模型快取。");
   el("modelState").textContent = "已清除快取，如未載入請重新下載或揀本機檔。";
 });
@@ -1470,38 +1598,55 @@ function restoreDialogue(gray, ctx, w, h) {
   ctx.putImageData(img, 0, 0);
 }
 
-/* ---------- 單頁推論（含 Tensor dispose 防記憶體洩漏） ---------- */
+/* ---------- 單頁推論（含 Tensor dispose 與省記憶體分段模式） ---------- */
 function safeDispose(t) {
   try { if (t && typeof t.dispose === "function") t.dispose(); } catch (_) {}
+}
+function freeCanvas(c) {
+  if (!c) return;
+  try { c.width = 0; c.height = 0; } catch (_) {}
 }
 
 async function colorizePage(page, inferSize) {
   const t0 = performance.now();
+  const lowRam = el("optLowRam").checked;
   const bmp = await decodeImage(page.fileBlob, page.origUrl);
-  const w = bmp.width, h = bmp.height;
+  // 省記憶體模式下將工作／後處理畫布最大邊長限制喺 1024px，防止手機高解像原圖爆 RAM
+  let w = bmp.width, h = bmp.height;
+  if (lowRam && Math.max(w, h) > 1024) {
+    const r = 1024 / Math.max(w, h);
+    w = Math.max(1, Math.round(w * r));
+    h = Math.max(1, Math.round(h * r));
+  }
   page.w = w; page.h = h;
-  const origCanvas = makeCanvas(w, h), origCtx = origCanvas.getContext("2d");
+
+  let origCanvas = makeCanvas(w, h), origCtx = origCanvas.getContext("2d");
   origCtx.fillStyle = "#ffffff"; origCtx.fillRect(0, 0, w, h);
-  origCtx.drawImage(bmp.source, 0, 0);
+  origCtx.drawImage(bmp.source, 0, 0, w, h);
+  bmp.close();
 
   if (el("optSkipColor").checked && isColorPage(origCanvas, w, h)) {
-    bmp.close();
     const blob = await new Promise(res => origCanvas.toBlob(res, "image/jpeg", 0.92));
+    freeCanvas(origCanvas); origCanvas = null;
     return { blob, rawBlob: null, isColorPage: true, inferSize, meta: "彩色頁，原色保留", seconds: (performance.now() - t0) / 1000 };
   }
 
   const S = inferSize;
-  const sq = makeCanvas(S, S), sqCtx = sq.getContext("2d");
+  let sq = makeCanvas(S, S), sqCtx = sq.getContext("2d");
   sqCtx.fillStyle = "#ffffff"; sqCtx.fillRect(0, 0, S, S);
-  sqCtx.drawImage(bmp.source, 0, 0, S, S);
-  const graySq = grayOf(sqCtx, S, S);
-  const L = new Float32Array(S * S);
+  sqCtx.drawImage(origCanvas, 0, 0, S, S);
+  let graySq = grayOf(sqCtx, S, S);
+  let L = new Float32Array(S * S);
   for (let i = 0; i < L.length; i++) L[i] = graySq[i] / 127.5 - 1;
+  graySq = null;
 
-  const samCanvas = makeCanvas(1024, 1024), samCtx = samCanvas.getContext("2d");
+  let samCanvas = makeCanvas(1024, 1024), samCtx = samCanvas.getContext("2d");
   samCtx.drawImage(sq, 0, 0, 1024, 1024);
-  const gray1024 = grayOf(samCtx, 1024, 1024);
-  const samData = new Float32Array(3 * 1024 * 1024);
+  freeCanvas(sq); sq = null; sqCtx = null;
+  let gray1024 = grayOf(samCtx, 1024, 1024);
+  freeCanvas(samCanvas); samCanvas = null; samCtx = null;
+
+  let samData = new Float32Array(3 * 1024 * 1024);
   const plane1024 = 1024 * 1024;
   for (let j = 0; j < plane1024; j++) {
     const v = gray1024[j] / 255;
@@ -1509,24 +1654,70 @@ async function colorizePage(page, inferSize) {
     samData[plane1024 + j] = v;
     samData[plane1024 * 2 + j] = v;
   }
+  gray1024 = null;
+
+  // 若需要對白還原，先抽出灰階；喺推論期間唔留住原圖 canvas
+  let origGray = el("optDialogue").checked ? grayOf(origCtx, w, h) : null;
+  freeCanvas(origCanvas); origCanvas = null; origCtx = null;
 
   let samIn = null, samOut = null, lTensor = null, wdTensor = null, genOut = null;
+  let lazySam = null, lazyGen = null, s0T = null, s1T = null;
+  let outCanvas = null, result = null;
   try {
+    let activeSam = state.samSession;
+    if (state.lazyMode) {
+      page.meta = "載入 SAM (1/2)…";
+      if (state.selectedId === page.id) renderPreview();
+      lazySam = await loadLazySession("sam", "SAM encoder");
+      activeSam = lazySam;
+    }
+
     samIn = new ort.Tensor("float32", samData, [1, 3, 1024, 1024]);
-    samOut = await state.samSession.run({ rgb_input: samIn });
+    samData = null;
+    samOut = await activeSam.run({ rgb_input: samIn });
     safeDispose(samIn); samIn = null;
 
-    lTensor = new ort.Tensor("float32", L, [1, 1, S, S]);
-    wdTensor = new ort.Tensor("float32", new Float32Array(1024), [1, 1024]);
-    genOut = await state.genSession.run({
-      L_bw: lTensor,
-      sam_level0: samOut.sam_level0,
-      sam_level1: samOut.sam_level1,
-      wd14_embedding: wdTensor
-    });
+    if (state.lazyMode) {
+      // 複製 SAM 特徵後立即釋放 SAM 模型，騰出空間畀 Generator
+      const s0Meta = { type: samOut.sam_level0.type, dims: [...samOut.sam_level0.dims], data: samOut.sam_level0.data.slice() };
+      const s1Meta = { type: samOut.sam_level1.type, dims: [...samOut.sam_level1.dims], data: samOut.sam_level1.data.slice() };
+      safeDispose(samOut.sam_level0); safeDispose(samOut.sam_level1); samOut = null;
+      await safeReleaseSession(lazySam); lazySam = null;
+      await new Promise(r => setTimeout(r, 30));
+
+      page.meta = "載入 Generator (2/2)…";
+      if (state.selectedId === page.id) renderPreview();
+      lazyGen = await loadLazySession("gen", "Generator");
+
+      s0T = new ort.Tensor(s0Meta.type, s0Meta.data, s0Meta.dims);
+      s1T = new ort.Tensor(s1Meta.type, s1Meta.data, s1Meta.dims);
+      lTensor = new ort.Tensor("float32", L, [1, 1, S, S]); L = null;
+      wdTensor = new ort.Tensor("float32", new Float32Array(1024), [1, 1024]);
+      genOut = await lazyGen.run({
+        L_bw: lTensor,
+        sam_level0: s0T,
+        sam_level1: s1T,
+        wd14_embedding: wdTensor
+      });
+      safeDispose(s0T); s0T = null;
+      safeDispose(s1T); s1T = null;
+    } else {
+      lTensor = new ort.Tensor("float32", L, [1, 1, S, S]); L = null;
+      wdTensor = new ort.Tensor("float32", new Float32Array(1024), [1, 1024]);
+      genOut = await state.genSession.run({
+        L_bw: lTensor,
+        sam_level0: samOut.sam_level0,
+        sam_level1: samOut.sam_level1,
+        wd14_embedding: wdTensor
+      });
+      safeDispose(samOut.sam_level0); safeDispose(samOut.sam_level1); samOut = null;
+    }
+    safeDispose(lTensor); lTensor = null;
+    safeDispose(wdTensor); wdTensor = null;
 
     const out = genOut.rgb_pred.data, plane = S * S;
-    const outCanvas = makeCanvas(S, S), outCtx = outCanvas.getContext("2d");
+    outCanvas = makeCanvas(S, S);
+    const outCtx = outCanvas.getContext("2d");
     const img = outCtx.createImageData(S, S);
     for (let k = 0; k < plane; k++) {
       img.data[k * 4]     = clip255((out[k] + 1) * 127.5);
@@ -1535,10 +1726,14 @@ async function colorizePage(page, inferSize) {
       img.data[k * 4 + 3] = 255;
     }
     outCtx.putImageData(img, 0, 0);
+    safeDispose(genOut.rgb_pred); genOut = null;
+    if (lazyGen) { await safeReleaseSession(lazyGen); lazyGen = null; }
 
-    const result = makeCanvas(w, h), rCtx = result.getContext("2d");
+    result = makeCanvas(w, h);
+    const rCtx = result.getContext("2d");
     rCtx.imageSmoothingEnabled = true; rCtx.imageSmoothingQuality = "high";
     rCtx.drawImage(outCanvas, 0, 0, w, h);
+    freeCanvas(outCanvas); outCanvas = null;
 
     if (el("optFixMouth").checked) fixMouthColor(rCtx, w, h);
     // 保留未調色嘅純 V6 輸出，之後拉滑桿／轉預設可以即時預覽，唔使重跑 AI 模型
@@ -1546,9 +1741,10 @@ async function colorizePage(page, inferSize) {
 
     enhanceColorCanvas(rCtx, w, h);
     if (state.refStats && state.refStrength > 0.001) applyRefMoodTransfer(rCtx, w, h);
-    if (el("optDialogue").checked) restoreDialogue(grayOf(origCtx, w, h), rCtx, w, h);
+    if (origGray) { restoreDialogue(origGray, rCtx, w, h); origGray = null; }
 
     const blob = await new Promise(res => result.toBlob(res, "image/jpeg", 0.92));
+    freeCanvas(result); result = null;
     const refTag = (state.refStats && state.refStrength > 0.001) ? ` + 參考色調 ${Math.round(state.refStrength * 100)}%` : "";
     return {
       blob,
@@ -1561,10 +1757,15 @@ async function colorizePage(page, inferSize) {
   } finally {
     safeDispose(samIn);
     if (samOut) { safeDispose(samOut.sam_level0); safeDispose(samOut.sam_level1); }
+    safeDispose(s0T); safeDispose(s1T);
     safeDispose(lTensor);
     safeDispose(wdTensor);
     if (genOut) safeDispose(genOut.rgb_pred);
-    bmp.close();
+    if (lazySam) await safeReleaseSession(lazySam);
+    if (lazyGen) await safeReleaseSession(lazyGen);
+    freeCanvas(origCanvas); freeCanvas(sq); freeCanvas(samCanvas);
+    freeCanvas(outCanvas); freeCanvas(result);
+    origGray = null; samData = null; L = null;
   }
 }
 
@@ -1675,7 +1876,7 @@ async function runSingle(page) {
 
 el("runAllBtn").addEventListener("click", async () => {
   if (state.busy) return;
-  if (!state.samSession || !state.genSession) { log("請先載入 V6 模型。"); return; }
+  if (!state.lazyMode && (!state.samSession || !state.genSession)) { log("請先載入 V6 模型。"); return; }
   const targets = state.pages.filter(p => p.status !== "done");
   const list = targets.length ? targets : state.pages;
   if (!list.length) return;
@@ -1731,7 +1932,7 @@ el("downloadZipBtn").addEventListener("click", async () => {
 
 /* ---------- UI 更新 ---------- */
 function updateButtons() {
-  const hasModel = !!(state.samSession && state.genSession);
+  const hasModel = !!(state.lazyMode || (state.samSession && state.genSession));
   const doneCount = state.pages.filter(p => p.status === "done").length;
   const gradableCount = state.pages.filter(p => p.status === "done" && p.rawBlob && !p.isColorPage).length;
   el("runAllBtn").disabled = !hasModel || !state.pages.length || state.busy;
@@ -1815,7 +2016,7 @@ el("compareSlider").addEventListener("input", (e) => {
 });
 el("rerunOneBtn").addEventListener("click", async () => {
   const p = state.pages.find(x => x.id === state.selectedId);
-  if (!p || state.busy || !state.samSession) return;
+  if (!p || state.busy || (!state.lazyMode && !state.samSession)) return;
   state.busy = true; updateButtons();
   await runSingle(p);
   state.busy = false; updateButtons();
