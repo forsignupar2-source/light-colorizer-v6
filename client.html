@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+<title>Light 上色 V6（手機連線版）</title>
+<style>
+  :root {
+    --bg: #0c1d20; --surface: #152f35; --surface-2: #1c3d45; --border: #285058;
+    --text: #ebf2f0; --muted: #8fb1ab; --accent: #f5b942; --accent-ink: #1a1200;
+    --ok: #38b583; --err: #e86868;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; background: var(--bg); color: var(--text);
+    font-family: "PingFang TC", "Microsoft JhengHei", system-ui, -apple-system, sans-serif;
+    font-size: 14px; line-height: 1.5;
+  }
+  main { max-width: 780px; margin: 0 auto; padding: 14px 14px 48px; }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 8px; padding-bottom: 12px; border-bottom: 1px solid var(--border);
+  }
+  h1 { font-size: 21px; margin: 0; }
+  h2 { font-size: 15px; margin: 0 0 10px; }
+  .dim { color: var(--muted); font-size: 12.5px; margin: 4px 0 0; }
+  section {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 16px; padding: 14px; margin-top: 14px;
+  }
+  .pill {
+    padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    background: var(--surface-2); border: 1px solid var(--border); color: var(--muted);
+  }
+  .pill.ok { color: #7ee2b8; border-color: rgba(56,181,131,.45); background: rgba(56,181,131,.12); }
+  .pill.err { color: #f7a7a7; border-color: rgba(232,104,104,.45); background: rgba(232,104,104,.12); }
+  button, .filebtn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    min-height: 42px; padding: 8px 18px; border: 0; border-radius: 999px;
+    background: var(--accent); color: var(--accent-ink);
+    font-size: 14px; font-weight: 700; cursor: pointer; text-decoration: none;
+  }
+  button:disabled { opacity: .4; cursor: default; }
+  .ghost { background: var(--bg); color: var(--text); border: 1px solid var(--border); font-weight: 600; }
+  .danger { background: rgba(232,104,104,.18); color: #f6b3b3; border: 1px solid rgba(232,104,104,.45); }
+  .btn-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; align-items: center; }
+  select {
+    min-height: 38px; font-size: 13.5px; border-radius: 10px; padding: 0 10px;
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+  }
+  input[type="range"] { accent-color: var(--accent); width: 100%; }
+  input[type="file"] { display: none; }
+  .field-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; }
+  .check-row { display: flex; flex-wrap: wrap; gap: 10px 16px; margin-top: 10px; font-size: 13px; }
+  .check-row label { display: inline-flex; align-items: center; gap: 6px; }
+  .check-row input { width: 16px; height: 16px; accent-color: var(--accent); }
+  .preset-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .preset-chip {
+    min-height: 32px; padding: 4px 12px; font-size: 12.5px; font-weight: 600;
+    border-radius: 999px; background: var(--bg); color: var(--text); border: 1px solid var(--border);
+  }
+  .preset-chip.active { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+  .grade-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; margin-top: 10px; }
+  @media (max-width: 480px) { .grade-grid { grid-template-columns: 1fr; } }
+  .grade-item label { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
+  .grade-item label strong { color: var(--text); }
+  .dropzone {
+    display: block; margin-top: 10px; padding: 20px 14px; border-radius: 14px; text-align: center;
+    border: 2px dashed var(--border); background: var(--bg); cursor: pointer;
+  }
+  .progress-wrap {
+    margin-top: 12px; padding: 10px 12px; border-radius: 10px;
+    background: var(--bg); border: 1px solid var(--border);
+  }
+  .progress-bar { height: 8px; background: var(--surface-2); border-radius: 999px; overflow: hidden; margin-top: 6px; }
+  .progress-fill { height: 100%; width: 0%; background: var(--accent); transition: width .2s; }
+  .compare-stage {
+    position: relative; margin-top: 10px; border-radius: 12px; overflow: hidden;
+    border: 1px solid var(--border); background: #081214; display: flex; justify-content: center; padding: 8px;
+  }
+  .compare-inner { position: relative; display: inline-block; max-width: 100%; line-height: 0; border-radius: 6px; overflow: hidden; background: #fff; }
+  .compare-inner img { display: block; max-width: 100%; max-height: 68vh; width: auto; height: auto; pointer-events: none; }
+  .compare-after { position: absolute; inset: 0; pointer-events: none; clip-path: inset(0 0 0 50%); }
+  .compare-after img { width: 100%; height: 100%; object-fit: contain; }
+  .compare-line { position: absolute; top: 0; bottom: 0; left: 50%; width: 2px; background: var(--accent); pointer-events: none; }
+  .compare-range { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; background: transparent; -webkit-appearance: none; appearance: none; }
+  .compare-range::-webkit-slider-thumb {
+    -webkit-appearance: none; width: 28px; height: 28px; border-radius: 999px;
+    background: var(--accent); border: 2px solid #fff;
+  }
+  .badge-lbl { position: absolute; top: 8px; padding: 2px 8px; border-radius: 6px; background: rgba(0,0,0,.62); color: #fff; font-size: 11px; line-height: 1.4; pointer-events: none; }
+  .queue-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(145px, 1fr)); gap: 10px; margin-top: 10px; }
+  .qcard { background: var(--bg); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; cursor: pointer; }
+  .qcard.active { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(245,185,66,.35); }
+  .qthumb-wrap { position: relative; aspect-ratio: 3/4; background: #fff; overflow: hidden; }
+  .qthumb-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .qstatus { position: absolute; top: 6px; left: 6px; padding: 2px 7px; border-radius: 6px; font-size: 11px; font-weight: 700; background: rgba(0,0,0,.68); color: #fff; }
+  .qstatus.done { background: var(--ok); color: #062115; }
+  .qstatus.running { background: var(--accent); color: var(--accent-ink); }
+  .qstatus.error { background: var(--err); color: #fff; }
+  .qfoot { padding: 7px 8px; font-size: 12px; }
+  .qname { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .qmeta { display: flex; justify-content: space-between; margin-top: 4px; font-size: 11px; color: var(--muted); }
+  .qmeta a { color: var(--accent); font-weight: 700; text-decoration: none; }
+  .hidden { display: none !important; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>Light 上色 V6（手機連線版）</h1>
+      <p class="dim">運算由電腦後端處理・手機 <strong>0MB 模型下載</strong>・唔會閃退</p>
+    </div>
+    <span id="serverPill" class="pill">連線檢查中…</span>
+  </header>
+
+  <section>
+    <h2>1. 揀漫畫檔案</h2>
+    <label class="dropzone" for="fileInput">
+      <div style="font-size:15px; font-weight:700;">撳呢度揀相片／檔案</div>
+      <p class="dim">支援多張 <strong>JPG / PNG / WEBP</strong>、<strong>.ZIP / .CBZ</strong>、<strong>.EPUB</strong> 及完整 <strong>.PDF</strong></p>
+      <input id="fileInput" type="file" multiple accept="image/*,.zip,.cbz,.epub,.pdf,application/zip,application/epub+zip,application/pdf" />
+    </label>
+    <p id="selectedInfo" class="dim">未揀檔案。</p>
+
+    <div class="field-row">
+      <label for="inferSize">推論解像度</label>
+      <select id="inferSize">
+        <option value="512">512 快</option>
+        <option value="640" selected>640 平衡</option>
+        <option value="768">768 細緻</option>
+      </select>
+    </div>
+    <div class="check-row">
+      <label><input id="optSkipColor" type="checkbox" checked /> 略過彩色頁</label>
+      <label><input id="optFixMouth" type="checkbox" checked /> 嘴唇修正</label>
+      <label><input id="optDialogue" type="checkbox" checked /> 對白框還原黑白</label>
+    </div>
+
+    <div class="preset-row">
+      <button type="button" class="preset-chip active" data-preset="vivid">鮮明通透</button>
+      <button type="button" class="preset-chip" data-preset="pastel">柔美粉彩</button>
+      <button type="button" class="preset-chip" data-preset="cinema">電影濃彩</button>
+      <button type="button" class="preset-chip" data-preset="raw">原味 V6</button>
+    </div>
+    <div class="grade-grid">
+      <div class="grade-item">
+        <label><span>中間調提亮</span><strong id="gGammaVal" class="mono">1.14</strong></label>
+        <input id="gGamma" type="range" min="85" max="145" value="114" />
+      </div>
+      <div class="grade-item">
+        <label><span>自然鮮豔</span><strong id="gVibVal" class="mono">+42%</strong></label>
+        <input id="gVib" type="range" min="0" max="100" value="42" />
+      </div>
+      <div class="grade-item">
+        <label><span>整體飽和</span><strong id="gSatVal" class="mono">+18%</strong></label>
+        <input id="gSat" type="range" min="-20" max="80" value="18" />
+      </div>
+      <div class="grade-item">
+        <label><span>對比度</span><strong id="gConVal" class="mono">+10%</strong></label>
+        <input id="gCon" type="range" min="-15" max="40" value="10" />
+      </div>
+    </div>
+
+    <div class="btn-row">
+      <button id="startBtn" type="button" disabled>開始自動上色</button>
+      <button id="stopBtn" type="button" class="danger hidden">停止</button>
+      <a id="zipBtn" class="filebtn ghost hidden" download>打包下載全部 (.ZIP)</a>
+    </div>
+
+    <div id="progressWrap" class="progress-wrap hidden">
+      <div style="display:flex; justify-content:space-between; font-size:12.5px;">
+        <span id="progressText">處理中…</span>
+        <span id="progressPct" class="mono">0%</span>
+      </div>
+      <div class="progress-bar"><div id="progressFill" class="progress-fill"></div></div>
+    </div>
+    <p id="statusMsg" class="dim"></p>
+  </section>
+
+  <section id="previewSection" class="hidden">
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+      <h2 style="margin:0;" id="previewTitle">前後對比</h2>
+      <a id="dlOneBtn" class="filebtn" style="min-height:34px; padding:4px 12px; font-size:12.5px;" download>下載呢頁</a>
+    </div>
+    <p class="dim" id="previewMeta"></p>
+    <div class="compare-stage">
+      <div class="compare-inner">
+        <img id="imgBefore" alt="原稿" />
+        <div class="compare-after" id="afterWrap"><img id="imgAfter" alt="上色後" /></div>
+        <div class="compare-line" id="compareLine"></div>
+        <span class="badge-lbl" style="left:8px;">原稿</span>
+        <span class="badge-lbl" style="right:8px;">上色後</span>
+        <input id="compareSlider" class="compare-range" type="range" min="0" max="100" value="50" />
+      </div>
+    </div>
+  </section>
+
+  <section id="queueSection" class="hidden">
+    <h2>成品清單（可長按單張圖片儲存到相簿）</h2>
+    <div id="queueGrid" class="queue-grid"></div>
+  </section>
+</main>
+
+<script>
+"use strict";
+const PRESETS = {
+  vivid:  { gamma: 1.14, vibrance: 0.42, saturation: 0.18, contrast: 0.10, warmth: 4 },
+  pastel: { gamma: 1.22, vibrance: 0.30, saturation: 0.08, contrast: 0.04, warmth: 6 },
+  cinema: { gamma: 1.06, vibrance: 0.50, saturation: 0.24, contrast: 0.16, warmth: 2 },
+  raw:    { gamma: 1.00, vibrance: 0.00, saturation: 0.00, contrast: 0.00, warmth: 0 }
+};
+let selectedFiles = [];
+let currentJobId = null;
+let selectedIdx = null;
+let pollTimer = null;
+let currentPreset = "vivid";
+let currentWarmth = 4;
+
+const el = (id) => document.getElementById(id);
+
+async function checkHealth() {
+  try {
+    const r = await fetch("/api/health");
+    const j = await r.json();
+    const p = el("serverPill");
+    if (j.ok) {
+      p.textContent = j.models_loaded ? `後端就緒 (${j.provider})` : (j.models_downloaded ? "後端連線（首次上色載入）" : "後端連線（首次將下載模型）");
+      p.className = "pill ok";
+    }
+  } catch (e) {
+    el("serverPill").textContent = "未能連線後端";
+    el("serverPill").className = "pill err";
+  }
+}
+
+document.querySelectorAll(".preset-chip").forEach(btn => {
+  btn.addEventListener("click", () => {
+    currentPreset = btn.dataset.preset;
+    const p = PRESETS[currentPreset];
+    el("gGamma").value = Math.round(p.gamma * 100);
+    el("gGammaVal").textContent = p.gamma.toFixed(2);
+    el("gVib").value = Math.round(p.vibrance * 100);
+    el("gVibVal").textContent = `+${Math.round(p.vibrance * 100)}%`;
+    el("gSat").value = Math.round(p.saturation * 100);
+    el("gSatVal").textContent = `+${Math.round(p.saturation * 100)}%`;
+    el("gCon").value = Math.round(p.contrast * 100);
+    el("gConVal").textContent = `+${Math.round(p.contrast * 100)}%`;
+    currentWarmth = p.warmth;
+    document.querySelectorAll(".preset-chip").forEach(b => b.classList.toggle("active", b === btn));
+  });
+});
+[["gGamma","gGammaVal",v=>(v/100).toFixed(2)],["gVib","gVibVal",v=>(v>=0?"+":"")+v+"%"],["gSat","gSatVal",v=>(v>=0?"+":"")+v+"%"],["gCon","gConVal",v=>(v>=0?"+":"")+v+"%"]].forEach(([id,lbl,fmt])=>{
+  el(id).addEventListener("input", () => {
+    el(lbl).textContent = fmt(Number(el(id).value));
+    currentPreset = "custom";
+    document.querySelectorAll(".preset-chip").forEach(b => b.classList.remove("active"));
+  });
+});
+
+el("fileInput").addEventListener("change", (e) => {
+  selectedFiles = Array.from(e.target.files || []);
+  el("selectedInfo").textContent = selectedFiles.length
+    ? `已揀 ${selectedFiles.length} 個檔案：${selectedFiles.map(f => f.name).slice(0, 4).join("、")}${selectedFiles.length > 4 ? "…" : ""}`
+    : "未揀檔案。";
+  el("startBtn").disabled = !selectedFiles.length;
+});
+
+el("startBtn").addEventListener("click", async () => {
+  if (!selectedFiles.length) return;
+  el("startBtn").disabled = true;
+  el("zipBtn").classList.add("hidden");
+  el("progressWrap").classList.remove("hidden");
+  el("progressText").textContent = "上載檔案到電腦後端…";
+  el("progressFill").style.width = "0%";
+  el("progressPct").textContent = "0%";
+  el("statusMsg").textContent = "";
+
+  const fd = new FormData();
+  selectedFiles.forEach(f => fd.append("files", f));
+  fd.append("infer_size", el("inferSize").value);
+  fd.append("preset", currentPreset);
+  fd.append("gamma", String(Number(el("gGamma").value) / 100));
+  fd.append("vibrance", String(Number(el("gVib").value) / 100));
+  fd.append("saturation", String(Number(el("gSat").value) / 100));
+  fd.append("contrast", String(Number(el("gCon").value) / 100));
+  fd.append("warmth", String(currentWarmth));
+  fd.append("skip_color", String(el("optSkipColor").checked));
+  fd.append("fix_mouth", String(el("optFixMouth").checked));
+  fd.append("restore_dialogue", String(el("optDialogue").checked));
+
+  try {
+    const resp = await fetch("/api/jobs", { method: "POST", body: fd });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+    currentJobId = data.job_id;
+    selectedIdx = null;
+    el("stopBtn").classList.remove("hidden");
+    el("queueSection").classList.remove("hidden");
+    if (data.errors && data.errors.length) {
+      el("statusMsg").textContent = "部分檔案略過：" + data.errors.join("；");
+    }
+    pollJob();
+  } catch (err) {
+    el("statusMsg").textContent = "啟動失敗：" + err.message;
+    el("startBtn").disabled = false;
+  }
+});
+
+el("stopBtn").addEventListener("click", async () => {
+  if (!currentJobId) return;
+  await fetch(`/api/jobs/${currentJobId}/stop`, { method: "POST" });
+  el("progressText").textContent = "等待當前頁面完成後停止…";
+});
+
+async function pollJob() {
+  clearTimeout(pollTimer);
+  if (!currentJobId) return;
+  try {
+    const r = await fetch(`/api/jobs/${currentJobId}`);
+    const j = await r.json();
+    const pct = j.total ? Math.round((j.done / j.total) * 100) : 0;
+    el("progressFill").style.width = pct + "%";
+    el("progressPct").textContent = pct + "%";
+    el("progressText").textContent =
+      j.status === "running" ? `上色中 (${j.current}/${j.total})：${j.current_name}` :
+      j.status === "done" ? `全部完成 (${j.done}/${j.total})` :
+      j.status === "stopped" ? `已停止 (${j.done}/${j.total})` :
+      j.status === "error" ? `錯誤：${j.error}` : "排隊中…";
+
+    renderQueue(j.pages);
+    if (j.done > 0) {
+      el("zipBtn").href = `/api/jobs/${currentJobId}/zip`;
+      el("zipBtn").classList.remove("hidden");
+      if (selectedIdx === null) {
+        const firstDone = j.pages.find(p => p.status === "done");
+        if (firstDone) showPreview(firstDone);
+      }
+    }
+
+    if (j.status === "queued" || j.status === "running") {
+      pollTimer = setTimeout(pollJob, 1200);
+    } else {
+      el("stopBtn").classList.add("hidden");
+      el("startBtn").disabled = !selectedFiles.length;
+      checkHealth();
+    }
+  } catch (e) {
+    pollTimer = setTimeout(pollJob, 2500);
+  }
+}
+
+function showPreview(page) {
+  selectedIdx = page.index;
+  el("previewSection").classList.remove("hidden");
+  el("previewTitle").textContent = page.name;
+  el("previewMeta").textContent = page.meta;
+  const outUrl = `/api/jobs/${currentJobId}/page/${page.index}?kind=out`;
+  el("imgBefore").src = `/api/jobs/${currentJobId}/page/${page.index}?kind=orig`;
+  el("imgAfter").src = outUrl;
+  el("dlOneBtn").href = outUrl;
+  el("dlOneBtn").download = page.out_name;
+}
+
+function renderQueue(pages) {
+  const grid = el("queueGrid");
+  grid.innerHTML = "";
+  pages.forEach(p => {
+    const card = document.createElement("div");
+    card.className = "qcard" + (p.index === selectedIdx ? " active" : "");
+    const stTxt = p.status === "done" ? "完成" : (p.status === "running" ? "上色中" : (p.status === "error" ? "失敗" : "排隊"));
+    const thumb = p.status === "done"
+      ? `<img src="/api/jobs/${currentJobId}/page/${p.index}?kind=out" alt="${p.name}" />`
+      : `<div style="display:flex;align-items:center;justify-content:center;height:100%;color:#333;font-size:12px;">${stTxt}</div>`;
+    const dl = p.status === "done"
+      ? `<a href="/api/jobs/${currentJobId}/page/${p.index}?kind=out" download="${p.out_name}" onclick="event.stopPropagation()">下載</a>`
+      : `<span></span>`;
+    card.innerHTML = `
+      <div class="qthumb-wrap">${thumb}<span class="qstatus ${p.status}">${stTxt}</span></div>
+      <div class="qfoot">
+        <div class="qname">${p.name}</div>
+        <div class="qmeta"><span>${p.status === "done" ? p.seconds + "s" : p.meta}</span>${dl}</div>
+      </div>
+    `;
+    if (p.status === "done") {
+      card.addEventListener("click", () => {
+        showPreview(p);
+        renderQueue(pages);
+        el("previewSection").scrollIntoView({ behavior: "smooth", block: "nearest" });
+      });
+    }
+    grid.appendChild(card);
+  });
+}
+
+el("compareSlider").addEventListener("input", (e) => {
+  const v = Number(e.target.value);
+  el("afterWrap").style.clipPath = `inset(0 0 0 ${v}%)`;
+  el("compareLine").style.left = `${v}%`;
+});
+
+checkHealth();
+</script>
+</body>
+</html>
